@@ -811,7 +811,6 @@ python -c "import pathlib, shutil, seedream_mcp; src = pathlib.Path(seedream_mcp
 # 模型與端點
 --model [doubao-seedream-5.5|doubao-seedream-5.0-pro|doubao-seedream-5.0|doubao-seedream-5.0-lite|doubao-seedream-5.0-flash|doubao-seedream-4.5|doubao-seedream-4.0]
                                                  # 模型選擇；完整 Model ID 或 Endpoint ID 經 SEEDREAM_MODEL_ID 傳入 (預設: doubao-seedream-5.5)
-                                                 # 升級提示：預設模型已由 doubao-seedream-5.0 切換，升級前依賴 3K/4K 預設尺寸的部署需明確指定原模型或調整 SEEDREAM_DEFAULT_SIZE
 --base-url TEXT                                    # 模型 API 端點 URL（須 https，http 需設 SEEDREAM_ALLOW_HTTP_BASE_URL=true 豁免）
 
 # 生成請求行為
@@ -874,6 +873,7 @@ ARK_API_KEY=your_key uvx seedream-image-mcp --model doubao-seedream-5.0-pro
 - **有狀態會話依賴用戶端正確斷開**：舊規範修訂用戶端的 streamable-http 會話在用戶端傳送 DELETE 或程序結束時回收，用戶端異常退出時會話駐留；大量短連用戶端的部署建議改用 `--stateless`，新規範修訂用戶端無會話、不受此影響。
 - **Linux 宿主掛載目錄屬主**：容器以 uid 1000 執行，compose 掛載的 `./.seedream` 目錄需對該使用者可寫：`mkdir -p .seedream && chown 1000:1000 .seedream`；Docker Desktop 不受影響。
 - **出站連線不走系統代理**：API 呼叫與圖片下載固定忽略 `HTTP_PROXY` 等系統代理環境變數；企業代理環境需保證主機直連網際網路，或經網路層透明代理轉送。
+- **預設模型已切換**：預設模型已由 doubao-seedream-5.0 切換，升級前依賴 3K/4K 預設尺寸的部署需明確指定原模型或調整 `SEEDREAM_DEFAULT_SIZE`。
 
 ## ❓ 常見問題
 

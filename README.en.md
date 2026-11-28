@@ -811,7 +811,6 @@ The server provides the following MCP prompt templates to generate text-to-image
 # Model & endpoint
 --model [doubao-seedream-5.5|doubao-seedream-5.0-pro|doubao-seedream-5.0|doubao-seedream-5.0-lite|doubao-seedream-5.0-flash|doubao-seedream-4.5|doubao-seedream-4.0]
                                                    # Model selection; full Model IDs or Endpoint IDs go through SEEDREAM_MODEL_ID (default: doubao-seedream-5.5)
-                                                   # Upgrade note: the default model changed from doubao-seedream-5.0; deployments relying on 3K/4K default sizes must pin the previous model or adjust SEEDREAM_DEFAULT_SIZE
 --base-url TEXT                                    # Model API endpoint URL (must be https; http requires SEEDREAM_ALLOW_HTTP_BASE_URL=true)
 
 # Generation request behavior
@@ -874,6 +873,7 @@ Configuration priority: MCP client explicit config (CLI args) > runtime system e
 - **Stateful sessions rely on clients disconnecting properly**: streamable-http sessions of legacy-revision clients are reclaimed when the client sends DELETE or the process exits, and linger if a client crashes; deployments with many short-lived clients should use `--stateless`. Modern-revision clients have no sessions and are unaffected.
 - **Ownership of the mounted directory on Linux hosts**: the container runs as uid 1000, so the `./.seedream` directory mounted by compose must be writable by that user: `mkdir -p .seedream && chown 1000:1000 .seedream`; Docker Desktop is unaffected.
 - **Outbound connections ignore system proxies**: API calls and image downloads ignore `HTTP_PROXY` and related environment variables; in corporate proxy environments the host needs direct internet access or a transparent network-layer proxy.
+- **The default model has changed**: the default model was switched from doubao-seedream-5.0; before upgrading, deployments that relied on the 3K/4K default sizes must pin the previous model or adjust `SEEDREAM_DEFAULT_SIZE`.
 
 ## ❓ FAQ
 
