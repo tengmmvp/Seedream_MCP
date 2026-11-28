@@ -396,7 +396,7 @@ Generate multiple images in sequence; supports text-to-sequence, single-image-to
 - `output_format` (optional) - Output file format; `jpeg` or `png`; by default not specified and handled by the API per the model default
 - `response_format` (optional) - Response format: `url` or `b64_json`; default `url`
 - `stream` (optional) - Whether to enable streaming output; default `false`; when enabled, `request_count` must be 1
-- `request_count` (optional) - Number of independent generations launched in parallel for the same prompt, each producing a group of images; the number of images in each group is decided by the model based on the prompt, up to max_images; range 1-10; default 1
+- `request_count` (optional) - Number of independent generations launched in parallel for the same prompt, each producing a group of images; the number of images in each group is decided by the model based on the prompt, up to `sequential_image_generation_options.max_images`; range 1-10; default 1
 - `parallelism` (optional) - Parallelism cap; range 1-10; default `min(request_count, 10)`; must not exceed `request_count`; usually no need to set manually
 - `auto_save` (optional) - Whether to auto-save locally; defaults to the global config (default true)
 - `save_path` (optional) - Custom save directory path

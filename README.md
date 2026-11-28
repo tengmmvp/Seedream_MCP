@@ -396,7 +396,7 @@ ARK_API_KEY=your_api_key_here uvx seedream-image-mcp --transport streamable-http
 - `output_format` (可选) - 输出文件格式，可选 `jpeg` 或 `png`，默认不指定，由 API 按模型默认处理
 - `response_format` (可选) - 响应格式：`url`或`b64_json`，默认`url`
 - `stream` (可选) - 是否启用流式输出，默认`false`；开启时 `request_count` 须为 1
-- `request_count` (可选) - 同一提示并行发起的独立生成次数，每次各产出一组图片，组内图片数量由模型按提示词决定，最多 `max_images` 张，范围 1-10，默认 1
+- `request_count` (可选) - 同一提示并行发起的独立生成次数，每次各产出一组图片，组内图片数量由模型按提示词决定，最多 `sequential_image_generation_options.max_images` 张，范围 1-10，默认 1
 - `parallelism` (可选) - 并行度上限，范围 1-10，默认 `min(request_count, 10)`，不得超过 `request_count`，一般无需手动指定
 - `auto_save` (可选) - 是否自动保存到本地，默认使用全局配置（默认 true）
 - `save_path` (可选) - 自定义保存目录路径
