@@ -199,10 +199,13 @@ RESPONSE_FORMAT_DESCRIPTION = "响应格式，url 返回可下载链接，b64_js
 STREAM_DESCRIPTION = (
     "是否启用流式输出，需当前模型支持；开启后将以事件流返回生成进度，且 request_count 必须为 1。"
 )
-REQUEST_COUNT_DESCRIPTION = "同一提示并行发起的独立生成次数，每次各产出一张图；适合一次获取多张候选图，与组图工具的 max_images 无关。"
+REQUEST_COUNT_DESCRIPTION = (
+    "同一提示并行发起的独立生成次数，每次各产出一张图；适合一次获取多张候选图，"
+    "与组图工具的 sequential_image_generation_options.max_images 无关。"
+)
 REQUEST_COUNT_SEQUENTIAL_DESCRIPTION = (
-    "同一提示并行发起的独立生成次数，每次各产出一组图片，组内图片数量由模型"
-    "按提示词决定，最多 max_images 张；适合一次获取多组独立的组图结果。"
+    "同一提示并行发起的独立生成次数，每次各产出一组图片，组内图片数量由模型按提示词决定，"
+    "最多 sequential_image_generation_options.max_images 张；适合一次获取多组独立的组图结果。"
 )
 REQUEST_COUNT_LAYER_DESCRIPTION = (
     "同一图片并行发起的独立拆分次数，每次各产出一组「底图与图层」图片，组内"
