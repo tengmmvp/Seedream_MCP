@@ -29,6 +29,7 @@ from _lib.log_fakes import (
     capturing_call_id_records,
     capture_loguru_messages,
     is_real_call_id,
+    records_with,
     stage_call_ids,
 )
 
@@ -1036,9 +1037,10 @@ async def test_body_limit_skip_warning_shares_call_id_with_handler_line() -> Non
 
 
 async def test_error_boundary_log_shares_call_id_with_handler_line() -> None:
-    """异常边界的未捕获异常 ERROR 行携带真实 call_id，与同请求 handler 侧行同 ID。"""
+    """异常边界的未捕获异常 ERROR 行携带真实 call_id 与堆栈，与同请求 handler 侧行同 ID。"""
     records: list[Any] = []
     sent: list[Message] = []
+    failure = RuntimeError("boom")
 
     async def send(message: Message) -> None:
         sent.append(message)
@@ -1047,7 +1049,7 @@ async def test_error_boundary_log_shares_call_id_with_handler_line() -> None:
         del scope, receive
         with call_id_scope():
             get_logger().info("handler-stage-probe")
-            raise RuntimeError("boom")
+            raise failure
 
     middleware = transport_module._CallIdScopeMiddleware(
         transport_module._ErrorBoundaryMiddleware(downstream)
@@ -1058,3 +1060,84 @@ async def test_error_boundary_log_shares_call_id_with_handler_line() -> None:
 
     assert_single_shared_real_call_id(records, "未捕获异常", "handler-stage-probe")
     assert sent[0]["status"] == 500
+    (boundary_record,) = records_with(records, "未捕获异常")
+    assert boundary_record["exception"] is not None
+    assert boundary_record["exception"].value is failure
+
+
+async def test_call_id_scope_logs_escaped_failure_after_response_started() -> None:
+    """响应已开始的失败：边界不记录直接上抛，最外层恰记一条带真实 call_id 与堆栈的 ERROR，异常继续上抛。"""
+    records: list[Any] = []
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        del scope, receive
+        with call_id_scope():
+            get_logger().info("handler-stage-probe")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("mid-stream failure")
+
+    middleware = transport_module._CallIdScopeMiddleware(
+        transport_module._ErrorBoundaryMiddleware(downstream)
+    )
+
+    with capturing_call_id_records(records):
+        with pytest.raises(RuntimeError, match="mid-stream failure") as exc_info:
+            await middleware({"type": "http", "headers": []}, cast(Receive, None), cast(Send, send))
+
+    assert_single_shared_real_call_id(records, "未捕获异常", "handler-stage-probe")
+    (escaped_record,) = records_with(records, "未捕获异常")
+    assert escaped_record["exception"] is not None
+    assert escaped_record["exception"].value is exc_info.value
+    assert [message["type"] for message in sent] == ["http.response.start"]
+
+
+async def test_call_id_scope_logs_failure_outside_error_boundary() -> None:
+    """异常边界之外的外层中间件抛异常：最外层记一条带真实 call_id 与堆栈的 ERROR 后上抛。"""
+    records: list[Any] = []
+
+    async def send(message: Message) -> None:
+        # 健康探针响应写入即失败，阶段行在失败点记录。
+        del message
+        get_logger().info("handler-stage-probe")
+        raise RuntimeError("response write failed")
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        raise AssertionError("健康探针短路不应进入下游")
+
+    # 生产链序：健康检查在异常边界之外，其直发不经尽力发送，写失败逃逸到最外层。
+    middleware = transport_module._CallIdScopeMiddleware(
+        transport_module._HealthCheckMiddleware(
+            transport_module._ErrorBoundaryMiddleware(downstream)
+        )
+    )
+    scope = {"type": "http", "method": "GET", "path": "/health", "headers": []}
+
+    with capturing_call_id_records(records):
+        with pytest.raises(RuntimeError, match="response write failed") as exc_info:
+            await middleware(scope, cast(Receive, None), cast(Send, send))
+
+    assert_single_shared_real_call_id(records, "未捕获异常", "handler-stage-probe")
+    (outer_record,) = records_with(records, "未捕获异常")
+    assert outer_record["exception"] is not None
+    assert outer_record["exception"].value is exc_info.value
+
+
+async def test_call_id_scope_reraises_cancellation_without_logging() -> None:
+    """asyncio.CancelledError 不记为未捕获异常，原样上抛。"""
+    records: list[Any] = []
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        del scope, receive, send
+        raise asyncio.CancelledError()
+
+    middleware = transport_module._CallIdScopeMiddleware(downstream)
+
+    with capturing_call_id_records(records):
+        with pytest.raises(asyncio.CancelledError):
+            await middleware({"type": "http", "headers": []}, cast(Receive, None), cast(Send, None))
+
+    assert stage_call_ids(records, "未捕获异常") == []

@@ -910,12 +910,16 @@ class _LoopbackHostGuardMiddleware:
         await self.app(scope, receive, send)
 
 
+# 未捕获异常的 ERROR 文案，异常边界与最外层调用关联作用域共用。
+_UNCAUGHT_EXCEPTION_LOG_MESSAGE = "streamable-http 请求处理未捕获异常"
+
+
 class _ErrorBoundaryMiddleware:
     """内层未捕获异常转 500 响应的边界中间件。
 
-    仅配置 CORS 时装配：异常冒泡到服务器层的 500 不经 CORS 携带放行头，跨源
-    浏览器只能看到不可读的网络错误；本层位于 CORS 之内补发 500 使错误状态与
-    响应体可读。响应已开始后无法补发，异常重新上抛交服务器断连。
+    所有部署均装配：位于 CORS 之内补发 500，错误状态与响应体经放行头跨源可读。
+    响应未开始时记录带堆栈的 ERROR 并补发 500，不上抛。响应已开始后无法补发，
+    不记录直接上抛，交最外层调用关联作用域记录。
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -936,9 +940,9 @@ class _ErrorBoundaryMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         except Exception:
-            logger.opt(exception=True).error("streamable-http 请求处理未捕获异常")
             if response_started:
                 raise
+            logger.opt(exception=True).error(_UNCAUGHT_EXCEPTION_LOG_MESSAGE)
             await _send_asgi_json(
                 send, 500, flat_error_body("internal_error", "Internal server error")
             )
@@ -1142,6 +1146,8 @@ class _CallIdScopeMiddleware:
     SDK 会话 serve_loop 任务继承开场 POST 腿的 ID，
     「Session … crashed」等会话生命周期行挂开场 POST 腿的 ID（SDK 内部 spawn，无 context 参数），
     逐请求 handler 归因不受影响。
+    逃逸到本层的 Exception 在作用域内记录带堆栈的 ERROR 后原样上抛。
+    取消等 BaseException 不记录，原样上抛。
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -1152,7 +1158,11 @@ class _CallIdScopeMiddleware:
             await self.app(scope, receive, send)
             return
         with call_id_scope():
-            await self.app(scope, receive, send)
+            try:
+                await self.app(scope, receive, send)
+            except Exception:
+                logger.opt(exception=True).error(_UNCAUGHT_EXCEPTION_LOG_MESSAGE)
+                raise
 
 
 # ==================== streamable-http 中间件装配 ====================
@@ -1211,7 +1221,7 @@ def _attach_streamable_http_middleware(
     Starlette add_middleware 经 insert(0) 使后添加者为更外层。装配目标执行序为
     CallIdScope -> HostGuard（回环绑定为 LoopbackHostGuard，
     web 开启的非回环绑定为 AppHostGuard）-> CORS（配置 http_allowed_origins 时）-> HealthCheck -> LimitRequestBody
-    -> ErrorBoundary（配置 origins 时）-> 鉴权层 -> LargeBodyAdmission -> app，
+    -> ErrorBoundary -> 鉴权层 -> LargeBodyAdmission -> app，
     鉴权层为 Bearer（配置令牌时）或 Web Origin 守卫（web_enabled 且无令牌时，仅守
     /web/api 前缀），大请求体准入居鉴权层之内，未鉴权请求不占准入许可；超长请求
     与双申报走私形态在鉴权前被 413/400 早拒且错误体经 CORS 层可被跨源客户端读取，
@@ -1263,8 +1273,8 @@ def _attach_streamable_http_middleware(
             allowed_origins=allowed_origins,
         )
         logger.info("Web 操作台未配置令牌，已启用 /web/api 同源 Origin 与跨站 Sec-Fetch 校验")
-    if allowed_origins:
-        app.add_middleware(_ErrorBoundaryMiddleware)
+    # 异常边界装配于鉴权层之外，内层未捕获异常补发 500。
+    app.add_middleware(_ErrorBoundaryMiddleware)
     # 上限层收尾装配成为更外层，包住准入层并经 scope 键交出读体计数。
     app.add_middleware(_LimitRequestBodyMiddleware, max_body_size=max_body_size)
     app.add_middleware(_HealthCheckMiddleware)
@@ -1287,7 +1297,7 @@ def _attach_streamable_http_middleware(
         allowlist = _web_app_host_allowlist(host, config.http_allowed_hosts or ())
         if allowlist:
             app.add_middleware(_AppHostGuardMiddleware, allowed_hosts=allowlist)
-    # 收尾装配使调用关联作用域居全链最外层，异常边界与读体层失败行同请求腿 ID 归因。
+    # 收尾装配使调用关联作用域居全链最外层，失败行同请求腿 ID 归因。
     app.add_middleware(_CallIdScopeMiddleware)
 
 

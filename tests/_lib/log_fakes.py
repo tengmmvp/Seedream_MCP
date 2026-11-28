@@ -17,6 +17,7 @@ preserved_loguru_globals 放行块内对进程级 loguru sink 与 root logging
 test_transport_middleware_assembly 与 test_webapp_file_api 复用，
 另经 conftest 日志捕获类 fixture 供 test_call_id_propagation、
 test_call_id_dispatch_boundary 与 test_image_preview 复用。
+records_with 取消息含关键词的记录列表。
 stage_call_ids 按关键词取记录的 call_id 列表。
 is_real_call_id 判定 call_id 是否为真实形态（非占位符）。
 assert_single_shared_real_call_id 断言两组关键词各恰命中一条记录
@@ -198,9 +199,14 @@ def is_real_call_id(value: str) -> bool:
     return _CALL_ID_SHAPE.fullmatch(value) is not None
 
 
+def records_with(records: list[Any], keyword: str) -> list[Any]:
+    """取消息含关键词的记录列表。"""
+    return [record for record in records if keyword in record["message"]]
+
+
 def stage_call_ids(records: list[Any], keyword: str) -> list[str]:
     """取消息含关键词的记录的 call_id 列表，空列表即该阶段日志未出现。"""
-    return [record["extra"]["call_id"] for record in records if keyword in record["message"]]
+    return [record["extra"]["call_id"] for record in records_with(records, keyword)]
 
 
 def assert_single_shared_real_call_id(

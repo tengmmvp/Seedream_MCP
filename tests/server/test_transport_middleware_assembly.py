@@ -97,7 +97,7 @@ def active_config(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_attach_assembles_full_stack_for_loopback_with_token(active_config: None) -> None:
-    """回环绑定且配置令牌时装配六层：调用关联作用域、Host 校验、健康检查、请求体上限、Bearer 与大请求体准入。"""
+    """回环绑定且配置令牌时装配七层：调用关联作用域、Host 校验、健康检查、请求体上限、异常边界、Bearer 与大请求体准入。"""
     app = _FakeStarletteApp()
 
     _attach_streamable_http_middleware(app, "127.0.0.1", "secret")
@@ -110,6 +110,7 @@ def test_attach_assembles_full_stack_for_loopback_with_token(active_config: None
         _LoopbackHostGuardMiddleware,
         _HealthCheckMiddleware,
         _LimitRequestBodyMiddleware,
+        _ErrorBoundaryMiddleware,
         _BearerTokenAuthMiddleware,
         _LargeBodyAdmissionMiddleware,
     ]
@@ -118,7 +119,7 @@ def test_attach_assembles_full_stack_for_loopback_with_token(active_config: None
 def test_attach_skips_auth_and_host_guard_for_remote_without_token(
     active_config: None,
 ) -> None:
-    """非回环且无令牌时仅装配调用关联作用域、健康检查、请求体上限与大请求体准入四层。"""
+    """非回环且无令牌时仅装配调用关联作用域、健康检查、请求体上限、异常边界与大请求体准入五层。"""
     app = _FakeStarletteApp()
 
     _attach_streamable_http_middleware(app, "0.0.0.0", "")
@@ -127,6 +128,7 @@ def test_attach_skips_auth_and_host_guard_for_remote_without_token(
         _CallIdScopeMiddleware,
         _HealthCheckMiddleware,
         _LimitRequestBodyMiddleware,
+        _ErrorBoundaryMiddleware,
         _LargeBodyAdmissionMiddleware,
     ]
 
@@ -166,13 +168,16 @@ def test_attach_assembles_cors_when_origins_configured(
     assert cors_kwargs["allow_private_network"] is True
 
 
-def test_attach_without_origins_omits_error_boundary(active_config: None) -> None:
-    """未配置 origins 时不装配异常边界，异常交服务器层默认 500 处理。"""
+def test_attach_without_origins_assembles_error_boundary(active_config: None) -> None:
+    """未配置 origins 时同样装配异常边界：请求体上限之内、鉴权层之外。"""
     app = _FakeStarletteApp()
 
     _attach_streamable_http_middleware(app, "127.0.0.1", "secret")
 
-    assert _ErrorBoundaryMiddleware not in app.attached_classes()
+    classes = app.attached_classes()
+    boundary = classes.index(_ErrorBoundaryMiddleware)
+    assert classes[boundary - 1] == _LimitRequestBodyMiddleware
+    assert classes[boundary + 1] == _BearerTokenAuthMiddleware
 
 
 def test_attach_without_origins_skips_cors(active_config: None) -> None:
@@ -343,6 +348,7 @@ def test_attach_passes_config_body_limit_to_limit_layer(
         _LoopbackHostGuardMiddleware,
         _HealthCheckMiddleware,
         _LimitRequestBodyMiddleware,
+        _ErrorBoundaryMiddleware,
         _LargeBodyAdmissionMiddleware,
     ]
     limit_kwargs = next(
@@ -374,6 +380,7 @@ def test_attach_reads_active_config_once(monkeypatch: pytest.MonkeyPatch) -> Non
         _LoopbackHostGuardMiddleware,
         _HealthCheckMiddleware,
         _LimitRequestBodyMiddleware,
+        _ErrorBoundaryMiddleware,
         _LargeBodyAdmissionMiddleware,
     ]
     admission_kwargs = next(
@@ -461,12 +468,13 @@ def test_attach_assembles_origin_guard_for_web_without_token(active_config: None
 
     # 守卫与 Bearer 同槽：add_middleware 后添加者居前，守卫先于请求体上限装配，
     # 执行序依次为 CallIdScope、LoopbackHostGuard、HealthCheck、LimitRequestBody、
-    # Guard、准入闸。
+    # ErrorBoundary、Guard、准入闸。
     assert app.attached_classes() == [
         _CallIdScopeMiddleware,
         _LoopbackHostGuardMiddleware,
         _HealthCheckMiddleware,
         _LimitRequestBodyMiddleware,
+        _ErrorBoundaryMiddleware,
         _WebOriginGuardMiddleware,
         _LargeBodyAdmissionMiddleware,
     ]
@@ -719,7 +727,7 @@ async def test_error_boundary_converts_inner_exception_to_500() -> None:
 
 
 async def test_error_boundary_reraises_after_response_started() -> None:
-    """响应已开始后内层异常无法补发 500，重新上抛交服务器断连。"""
+    """响应已开始后内层异常无法补发 500，不记录直接上抛交最外层记录。"""
     sent: list[Message] = []
 
     async def downstream(scope: Any, receive: Any, send: Any) -> None:
@@ -731,14 +739,17 @@ async def test_error_boundary_reraises_after_response_started() -> None:
         sent.append(message)
 
     middleware = _ErrorBoundaryMiddleware(downstream)
-    with pytest.raises(RuntimeError, match="mid-stream failure"):
-        await middleware({"type": "http", "path": "/mcp"}, cast(Receive, None), send)
+    records: list[str] = []
+    with capture_loguru_messages(records):
+        with pytest.raises(RuntimeError, match="mid-stream failure"):
+            await middleware({"type": "http", "path": "/mcp"}, cast(Receive, None), send)
 
-    # 已发出的部分响应原样透传，未追加 500。
+    # 已发出的部分响应原样透传，未追加 500；边界自身不记录，ERROR 由最外层兜底。
     assert [message["type"] for message in sent] == [
         "http.response.start",
         "http.response.body",
     ]
+    assert records == []
 
 
 async def test_error_boundary_passes_non_http_scope_through() -> None:
