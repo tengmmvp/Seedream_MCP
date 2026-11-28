@@ -666,7 +666,7 @@ def test_collapse_regions_route_through_shared_helper() -> None:
 def test_collapse_collapsed_leaves_layout_via_discrete_display_transition() -> None:
     """折叠态脱离布局且收展动画保留：display: none 配离散过渡与起步样式。
 
-    仅以 grid-template-rows: 0fr 收起时折叠字段仍是网格项，默认视图的参数区留下空白行距。
+    仅以 grid-template-rows: 0fr 收起时折叠字段仍是弹性项，默认视图的参数区留下空白行距。
     display 的离散过渡撑住动画全程，@starting-style 为首次渲染与展开补足起步值，
     不支持的环境丢弃该过渡声明，退化为直接显隐。
     """
@@ -691,6 +691,27 @@ def test_collapse_collapsed_leaves_layout_via_discrete_display_transition() -> N
     assert re.search(
         r"\.collapse:not\(\.collapsed\) \.collapse-inner\s*\{[^}]*opacity: 0;", starting
     ), "首次渲染与展开缺内容透明度起步值"
+
+
+def test_param_grid_lone_fields_fill_row_via_wrapping_flex() -> None:
+    """参数区为可换行弹性布局，独占一行的字段撑满整行。
+
+    回退成网格并让复选框占整行时，其后的字段独占半行，右侧留空。
+    各选择器的规则须恰一条：级联后置的同选择器覆盖同样使独占行的字段留空。
+    """
+    css = (STATIC_DIR / "css" / "style.css").read_text(encoding="utf-8")
+    for selector, declarations in (
+        (".param-grid", ("display: flex;", "flex-wrap: wrap;")),
+        (".param-grid > .field", ("flex: 1 1 40%;", "min-width: 0;")),
+        (".param-grid > .field.field-wide", ("flex: 1 1 100%;",)),
+        (".field-checkbox", ("align-self: end;",)),
+    ):
+        rules = re.findall(rf"{re.escape(selector)} \{{([^}}]*)\}}", css)
+        assert len(rules) == 1, f"{selector} 规则须恰一条: {len(rules)}"
+        for declaration in declarations:
+            assert declaration in rules[0], f"{selector} 缺声明: {declaration}"
+    spanning = re.search(r"[^{}]*\.field-checkbox[^{}]*\{[^}]*(?:grid-column|flex)", css)
+    assert spanning is None, "复选框残留整行占位规则"
 
 
 def test_gallery_js_parse_contract() -> None:

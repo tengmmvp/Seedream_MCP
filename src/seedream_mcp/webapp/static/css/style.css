@@ -340,15 +340,20 @@ select:focus {
   margin: 6px 0 0;
 }
 
+/* 参数区为可换行弹性布局：独占一行的字段撑满整行。 */
 .param-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-wrap: wrap;
   gap: 12px 16px;
 }
 
-.field.field-wide,
-.field.field-checkbox {
-  grid-column: 1 / -1;
+.param-grid > .field {
+  flex: 1 1 40%;
+  min-width: 0;
+}
+
+.param-grid > .field.field-wide {
+  flex: 1 1 100%;
 }
 
 .field-checkbox {
@@ -768,7 +773,7 @@ select:focus {
 
 /* ==================== 过渡与动效 ==================== */
 
-/* 表单折叠区：收起态脱离布局，不占网格位。 */
+/* 表单折叠区：收起态脱离布局，不占位。 */
 .collapse {
   display: grid;
   grid-template-rows: 1fr;
