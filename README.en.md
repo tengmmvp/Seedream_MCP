@@ -874,6 +874,7 @@ Configuration priority: MCP client explicit config (CLI args) > runtime system e
 - **Ownership of the mounted directory on Linux hosts**: the container runs as uid 1000, so the `./.seedream` directory mounted by compose must be writable by that user: `mkdir -p .seedream && chown 1000:1000 .seedream`; Docker Desktop is unaffected.
 - **Outbound connections ignore system proxies**: API calls and image downloads ignore `HTTP_PROXY` and related environment variables; in corporate proxy environments the host needs direct internet access or a transparent network-layer proxy.
 - **The default model has changed**: the default model was switched from doubao-seedream-5.0; before upgrading, deployments that relied on the 3K/4K default sizes must pin the previous model or adjust `SEEDREAM_DEFAULT_SIZE`.
+- **Deployments that set `SEEDREAM_SSE_EVENT_MAX_SIZE` explicitly must recheck the value**: the lower bound for the per-event threshold is now derived from the model family's output pixel limit, rising from about 66.7 MiB to about 90.7 MiB for models whose resolution presets include 4K; an explicit value below the bound makes the service refuse to start, and the error reports the derived value.
 
 ## ❓ FAQ
 

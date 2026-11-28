@@ -874,6 +874,7 @@ ARK_API_KEY=your_key uvx seedream-image-mcp --model doubao-seedream-5.0-pro
 - **Linux 宿主挂载目录属主**：容器以 uid 1000 运行，compose 挂载的 `./.seedream` 目录需对该用户可写：`mkdir -p .seedream && chown 1000:1000 .seedream`；Docker Desktop 不受影响。
 - **出站连接不走系统代理**：API 调用与图片下载固定忽略 `HTTP_PROXY` 等系统代理环境变量；企业代理环境需保证主机直连公网，或经网络层透明代理转发。
 - **默认模型已切换**：默认模型已由 doubao-seedream-5.0 切换，升级前依赖 3K/4K 默认尺寸的部署需显式指定原模型或调整 `SEEDREAM_DEFAULT_SIZE`。
+- **显式配置 `SEEDREAM_SSE_EVENT_MAX_SIZE` 的部署须复核取值**：单事件阈值的推导下界改为按模型家族的输出像素上限计算，分辨率档位含 4K 的模型下由约 66.7 MiB 升至约 90.7 MiB，低于下界的显式值会拒绝启动，报错给出推导值。
 
 ## ❓ 常见问题
 
