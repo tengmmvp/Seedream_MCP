@@ -664,6 +664,7 @@ class _ClientHTTPMixin:
         """把流式请求的 200 响应解析为统一结果结构，SSE 优先、JSON 兜底。
 
         SSE 路径的 byte_limit 只约束保留事件的累计字节，渐进帧与未知类型事件不计。
+        接收总量另受 byte_limit 加忽略事件额度的安全阀约束。
         """
         if not is_sse_response(response):
             return await self._parse_json_success_response(response, deadline, byte_limit)

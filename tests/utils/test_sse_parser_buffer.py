@@ -991,6 +991,164 @@ async def test_parse_sse_response_trailing_event_counts_toward_retained_bytes_li
     assert str(len(retained) * 2) in exc_info.value.message
 
 
+# 接收总量安全阀用例的缩比参数：保留字节上限 32KiB 加忽略事件额度 64KiB 构成 96KiB 安全阀，
+# 渐进帧单帧 16KiB 出头，5 帧未超过安全阀、6 帧超过安全阀。
+_WIRE_FRAME = _partial_image_event(16 * 1024)
+_WIRE_RETAINED_BYTES_LIMIT = 32 * 1024
+_WIRE_ALLOWANCE = 64 * 1024
+_WIRE_COMPLETED_EVENT = (
+    b'data: {"type":"image_generation.completed","usage":{"generated_images":1}}\n\n'
+)
+
+
+class _ClosableCountingResponse(_FakeSSEResponse):
+    """记录消费块数与关闭次数的伪流式响应，供安全阀终止路径断言。"""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        super().__init__(chunks)
+        self.consumed = 0
+        self.closed = 0
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.consumed += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+async def _parse_sse_under_wire_valve(
+    response: httpx.Response, log: Logger | None = None
+) -> dict[str, Any]:
+    """以缩比的保留字节上限解析响应，单事件阈值放宽使渐进帧不受单事件截断干扰。"""
+    return await parse_sse_response(
+        response,
+        model_id="m",
+        buffer_max_size=64 * 1024,
+        event_truncate_threshold=4 * 1024 * 1024,
+        retained_bytes_limit=_WIRE_RETAINED_BYTES_LIMIT,
+        min_items=max_per_request_image_count(),
+        log=log if log is not None else _log(),
+    )
+
+
+async def test_parse_sse_response_terminates_on_wire_bytes_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纯渐进帧流的接收总量超过安全阀时关闭响应并抛无状态码的 SeedreamAPIError。
+
+    渐进帧不计保留字节，无安全阀时纯渐进帧流只受总时长预算约束。
+    无状态码即不可重试，已计费的生成请求不因接收超限重复发送。
+    """
+    monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
+    total_chunks = 1000
+    response = _ClosableCountingResponse([_WIRE_FRAME] * total_chunks)
+
+    with pytest.raises(SeedreamAPIError, match="SSE 响应流接收字节超限: 已接收") as exc_info:
+        await _parse_sse_under_wire_valve(cast(httpx.Response, response))
+
+    assert exc_info.value.status_code is None
+    # 文案携带安全阀数值便于现场诊断。
+    # 不提示调整环境变量：额度不可经配置调高。
+    assert str(_WIRE_RETAINED_BYTES_LIMIT + _WIRE_ALLOWANCE) in exc_info.value.message
+    assert "SEEDREAM_RESPONSE_BODY_LIMIT" not in exc_info.value.message
+    assert response.closed == 1
+    assert response.consumed < total_chunks
+
+
+async def test_parse_sse_response_wire_bytes_limit_keeps_collected_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已有产出后接收总量超过安全阀时保留已收条目，以截断计数标记 partial 且不抛错。
+
+    与条目上限同口径：关闭响应后残留段不再解析，
+    超过安全阀的块，其尾部未终结的产出事件与其后的 completed 均不入结果。
+    """
+    monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
+    wire_bytes_limit = _WIRE_RETAINED_BYTES_LIMIT + _WIRE_ALLOWANCE
+    # 第二块累计仍未超过安全阀，第三块超过安全阀。
+    assert len(_SUCCEEDED_EVENT) + 3 * len(_WIRE_FRAME) < wire_bytes_limit
+    assert len(_SUCCEEDED_EVENT) + 6 * len(_WIRE_FRAME) > wire_bytes_limit
+    unterminated_event = (
+        b'data: {"type":"image_generation.partial_succeeded","url":"http://x/2.png"}'
+    )
+    response = _ClosableCountingResponse(
+        [
+            _SUCCEEDED_EVENT,
+            _WIRE_FRAME * 3,
+            _WIRE_FRAME * 3 + unterminated_event,
+            _WIRE_COMPLETED_EVENT,
+        ]
+    )
+    log = _CapturingLog()
+
+    result = await _parse_sse_under_wire_valve(cast(httpx.Response, response), cast("Logger", log))
+
+    assert [item["url"] for item in result["data"]] == ["http://x/1.png"]
+    assert result["status"] == "partial"
+    assert result["truncated_events"] == 1
+    assert result["deadline_exceeded"] is False
+    assert result["usage"] == {}
+    assert response.closed == 1
+    # 终止出自安全阀：该路径唯一的告警恰一条。
+    wire_warnings = [call for call in log.warning_calls if "SSE 响应流接收字节超限" in str(call)]
+    assert len(wire_warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(
+            [_SUCCEEDED_EVENT, _WIRE_FRAME * 6 + _WIRE_COMPLETED_EVENT],
+            id="completed-in-crossing-chunk",
+        ),
+        pytest.param(
+            [_SUCCEEDED_EVENT, _WIRE_COMPLETED_EVENT, _WIRE_FRAME * 6],
+            id="completed-before-crossing-chunk",
+        ),
+    ],
+)
+async def test_parse_sse_response_wire_bytes_limit_not_triggered_after_completed(
+    monkeypatch: pytest.MonkeyPatch, chunks: list[bytes]
+) -> None:
+    """completed 已到后接收总量超过安全阀不终止读取，完整结果保留。
+
+    completed 落在超过安全阀的分块内同样不终止读取：安全阀检查在抽干分块内全部完整事件之后。
+    """
+    monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
+    response = _ClosableCountingResponse(chunks)
+
+    result = await _parse_sse_under_wire_valve(cast(httpx.Response, response))
+
+    assert response.consumed == len(chunks)
+    assert response.closed == 0
+    assert [item["url"] for item in result["data"]] == ["http://x/1.png"]
+    assert result["status"] == "completed"
+    assert result["usage"] == {"generated_images": 1}
+    assert result["truncated_events"] == 0
+
+
+async def test_parse_sse_response_wire_bytes_limit_not_triggered_under_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """接收总量未超过安全阀的流完整消费，不关闭响应、不计数截断。"""
+    monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
+    wire_bytes_limit = _WIRE_RETAINED_BYTES_LIMIT + _WIRE_ALLOWANCE
+    # 5 帧是安全阀容纳的最大整帧数，连同保留事件仍未超过安全阀。
+    assert wire_bytes_limit // len(_WIRE_FRAME) == 5
+    chunks = [_SUCCEEDED_EVENT, _WIRE_FRAME * 5, _WIRE_COMPLETED_EVENT]
+    response = _ClosableCountingResponse(chunks)
+
+    result = await _parse_sse_under_wire_valve(cast(httpx.Response, response))
+
+    assert response.consumed == len(chunks)
+    assert response.closed == 0
+    assert [item["url"] for item in result["data"]] == ["http://x/1.png"]
+    assert result["status"] == "completed"
+    assert result["truncated_events"] == 0
+
+
 async def test_parse_sse_response_ignored_events_leave_result_unchanged() -> None:
     """渐进帧与未知类型事件不进入条目收集，插入忽略事件后的解析结果与原流完全一致。"""
     succeeded = b'data: {"type":"image_generation.partial_succeeded","url":"http://x/1.png","created":1}\n\n'

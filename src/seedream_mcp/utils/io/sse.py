@@ -207,6 +207,12 @@ _SSE_PROGRESS_LOG_INTERVAL_BYTES = 16 * 1024 * 1024
 # 合法满额随能力表派生且单事件常在 KB 以上，远达不到该上限。
 _SSE_ITEM_OVERHEAD_BYTES = 448
 
+# 忽略事件的线路字节额度：叠加在保留字节上限上构成接收总量安全阀。
+# 忽略事件即渐进帧与未知类型事件，不计保留字节，
+# 无此额度时纯渐进帧流只受总时长预算约束。
+# 官方流式事件文档未定义渐进帧，额度无请求规模可依，取固定值。
+_SSE_IGNORED_BYTES_ALLOWANCE = 1024 * 1024 * 1024
+
 
 # 条目下限经参数注入：utils.io 不依赖 utils.model，合法满额由调用方自能力表派生。
 # 极小保留字节上限的推导值低于合法满额时以其兜底，防误伤合法批次。
@@ -371,10 +377,11 @@ class _SSEFrameBuffer:
 
 
 class _SSECollector:
-    """SSE 保留内容累计器：维护保留事件字节数、条目列表与条目上限。
+    """SSE 保留内容累计器：维护保留事件字节数、条目列表、条目上限与完成标记。
 
-    条目上限按单条解析产物的内存开销估计从保留字节上限派生，防大量小事件
-    在字节未超限时放大解析产物内存。条目数超上限后终止读取，流末尾残留段不再解析。
+    条目上限按单条解析产物的内存开销估计从保留字节上限派生，
+    防大量小事件在字节未超限时放大解析产物内存。
+    条目数或接收总量超限后终止读取，流末尾残留段不再解析。
     """
 
     def __init__(self, retained_bytes_limit: int, min_items: int) -> None:
@@ -382,6 +389,8 @@ class _SSECollector:
         self.retained_bytes = 0
         self.max_items = items_limit_for(retained_bytes_limit, min_items)
         self.capped = False
+        # completed 已到：接收总量安全阀对完成后的数据不触发。
+        self.completed = False
 
     def reached_cap(self) -> bool:
         """条目数超过允许的最大条目数，调用方应终止解析。
@@ -450,6 +459,32 @@ async def _terminate_sse_stream_on_retained_bytes_limit(
     )
 
 
+async def _terminate_sse_stream_on_wire_bytes_limit(
+    response: httpx.Response,
+    collector: _SSECollector,
+    *,
+    received_bytes: int,
+    wire_bytes_limit: int,
+    log: Logger,
+) -> None:
+    """接收总量超过安全阀时关闭响应终止读取：零产出抛无状态码的 SeedreamAPIError 不重试，已有产出保留为部分结果。"""
+    log.warning(
+        "SSE 响应流接收字节超限: 已接收 {} 字节，上限 {} 字节",
+        received_bytes,
+        wire_bytes_limit,
+    )
+    await _close_stream_response(response)
+    if collector.items:
+        return
+    raise SeedreamAPIError(
+        error_text(
+            "SSE 响应流接收字节超限: 已接收 {received} 字节，超过上限 {limit} 字节",
+            received=as_plain(received_bytes),
+            limit=as_plain(wire_bytes_limit),
+        )
+    )
+
+
 def _classify_sse_event(
     event: dict[str, Any],
     model_id: str,
@@ -468,7 +503,7 @@ def _classify_sse_event(
     Args:
         event: 已解析的 SSE 事件对象。
         model_id: 模型标识，用于图片项缺省值。
-        collector: 保留内容累计器，成功与失败事件直接追加至其条目列表。
+        collector: 保留内容累计器，成功与失败事件直接追加至其条目列表，完成事件置位其完成标记。
         log: loguru logger 实例。
         segment_len: 事件段字节规模，保留事件计入保留字节，忽略事件仅用于排查日志。
 
@@ -477,7 +512,7 @@ def _classify_sse_event(
 
     Raises:
         SeedreamAPIError: 事件为请求级错误且尚无任何产出条目时抛出，status_code
-            固定为 400；已有产出条目时保留部分结果，不抛出。
+            固定为 400。已有产出条目时保留部分结果，不抛出。
     """
     event_type = event.get("type")
     # 请求级错误事件：无 type 且顶层含 error 键。本质为 4xx，标记 status_code=400 使上层判定不可重试。
@@ -509,6 +544,7 @@ def _classify_sse_event(
         collector.items.append(format_sse_failed_event(event, model_id))
     elif event_type == "image_generation.completed":
         collector.retained_bytes += segment_len
+        collector.completed = True
         return True, event.get("usage", {}) or {}, event.get("tools")
     elif event_type == "image_generation.partial_image":
         # 渐进帧事件：中间帧不产出结果项，最终图仍由后续事件给出。
@@ -530,10 +566,10 @@ async def _drain_sse_complete_events(
     log: Logger,
     apply_completed: Callable[[bool, Any, list[dict[str, Any]] | None], None],
 ) -> int:
-    """事件解析阶段：抽干缓冲内完整事件段并分类处理，条目超上限即停，返回丢失 data 负载的事件数。"""
-    # 先抽干所有完整事件，避免后续缓冲截断时丢失已就绪事件；条目超上限即时停止
+    """事件解析阶段：抽干缓冲内完整事件段并分类处理，条目超限即停，返回丢失 data 负载的事件数。"""
+    # 先抽干所有完整事件，避免后续缓冲截断时丢失已就绪事件；条目超限即时停止
     # 解析本 chunk 剩余事件，上限以事件为粒度精确生效，关闭响应与截断计数由
-    # 下方超上限块统一承担。
+    # 下方超限块统一承担。
     lost_events = 0
     for seg_start, seg_end, dropped_remainder in frames.drain():
         event, error, lost_payload = await frames.parse_segment(seg_start, seg_end)
@@ -571,13 +607,14 @@ async def _consume_sse_chunks(
     collector: _SSECollector,
     apply_completed: Callable[[bool, Any, list[dict[str, Any]] | None], None],
 ) -> tuple[int, bool]:
-    """分帧消费阶段：逐块读取响应流，执行事件解析与保留字节、条目、单事件上限截断。
+    """分帧消费阶段：逐块读取响应流，执行事件解析与接收总量、保留字节、条目、单事件上限截断。
 
     Returns:
         (超限或解析失败丢弃的事件数, 是否因总时长预算超限提前终止)。
     """
-    # 接收字节只驱动进度日志，上限只计 collector.retained_bytes 的保留事件字节。
+    # 接收字节驱动进度日志与接收总量安全阀，保留字节上限只计 collector.retained_bytes。
     processed_bytes = 0
+    wire_bytes_limit = retained_bytes_limit + _SSE_IGNORED_BYTES_ALLOWANCE
     last_progress_log_bytes = 0
     # 超限或解析失败丢弃的 SSE 事件计数，用于区分「图片部分失败」与「事件被丢弃」。
     truncated_events = 0
@@ -613,7 +650,20 @@ async def _consume_sse_chunks(
                     response, collector, retained_bytes_limit=retained_bytes_limit, log=log
                 )
 
-            # 条目数超上限：与单事件截断同口径终止解析并计数标记 partial，关闭响应停止读取。
+            # 接收总量超过安全阀即终止解析，completed 已到则结果完整不触发。
+            if processed_bytes > wire_bytes_limit and not collector.completed:
+                await _terminate_sse_stream_on_wire_bytes_limit(
+                    response,
+                    collector,
+                    received_bytes=processed_bytes,
+                    wire_bytes_limit=wire_bytes_limit,
+                    log=log,
+                )
+                truncated_events += 1
+                collector.capped = True
+                break
+
+            # 条目数超限：与单事件截断同口径终止解析并计数标记 partial，关闭响应停止读取。
             if collector.reached_cap():
                 log.warning(
                     "SSE 事件条目数超过上限 {}: 已累计 {} 条，终止解析",
@@ -736,7 +786,7 @@ async def parse_sse_response(
         buffer_max_size: 已消费前缀的回收阈值，buffer 偏移达到此值时批量回收前缀以
             控制常驻内存。
         event_truncate_threshold: 单个未完成 SSE 事件的截断阈值，仅作防异常流无限
-            增长撑爆内存的安全阀；须大于单张合法图片 base64 负载上限，避免大图事件
+            增长撑爆内存的安全阀。须大于单张合法图片 base64 负载上限，避免大图事件
             被误截断而永久丢失。与 buffer_max_size 解耦，前者管单事件体积上限，
             后者管前缀回收频率。
         retained_bytes_limit: 保留事件的累计字节上限，超限时终止解析并关闭响应。
@@ -749,18 +799,20 @@ async def parse_sse_response(
         deadline: 解析全程的 time.monotonic 截止时间，None 表示不施加。
             读取超时按单次读操作计时，持续滴流时永不触发，截止时间封顶每次等块，
             到点经等块超时路径终止解析，持续就绪的流等块从不挂起，另经周期性
-            墙钟复查终止；同批已入队的块经打捞交付、不因取消丢弃。超时时关闭
+            墙钟复查终止。同批已入队的块经打捞交付、不因取消丢弃。超时时关闭
             响应：尚无已解析条目则抛 asyncio.TimeoutError 交由 client 并入超时
             重试，已有条目则保留部分结果返回。
 
     Returns:
         恒含 success/data/usage/status/tools/truncated_events/deadline_exceeded
-        七键的统一结果字典；truncated_events=0、deadline_exceeded=False 为干净流
+        七键的统一结果字典。truncated_events=0、deadline_exceeded=False 为干净流
         编码，事件被丢弃或超时提前终止时 status 收敛为 partial。
 
     Raises:
-        SeedreamAPIError: 保留事件累计字节超过 retained_bytes_limit，或上游返回
-            请求级错误事件。
+        SeedreamAPIError: 保留事件累计字节超过 retained_bytes_limit，
+            或上游返回请求级错误事件且尚无条目。
+            completed 到达前接收总量超过 retained_bytes_limit 加 _SSE_IGNORED_BYTES_ALLOWANCE
+            且尚无条目时同样抛出。
         asyncio.TimeoutError: 提供 deadline 且超过截止时间时流中尚无已解析条目。
     """
     usage: dict[str, Any] = {}
@@ -806,7 +858,7 @@ async def parse_sse_response(
         apply_completed=apply_completed,
     )
 
-    # 条目数超上限时流已被终止，残留段不再解析；正常流结束才进入末尾残留处理。
+    # 条目数或接收总量超限时流已被终止，残留段不再解析。
     if not collector.capped:
         truncated_events += await _resolve_sse_trailing_segment(
             frames,
@@ -820,7 +872,7 @@ async def parse_sse_response(
                 response, collector, retained_bytes_limit=retained_bytes_limit, log=log
             )
 
-    # completed 已到即结果完整，超时仅终止了尾部连接保持，不标记部分结果
+    # completed 已到即结果完整，超时仅终止了尾部连接保持，不标记部分结果。
     if deadline_exceeded and status == "completed":
         deadline_exceeded = False
     status = _finalize_sse_status(status, collector.items, truncated_events, deadline_exceeded)

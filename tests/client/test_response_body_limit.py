@@ -2,7 +2,7 @@
 
 覆盖错误体独立上限与状态码重试语义、错误体 JSON 解析阈值分派与 message 截断、
 response_body_limit 显式配置与按请求形态投影、成功体 data 条目上限、
-SSE 截断阈值边界与计数透传、SSE 渐进帧不计入读体上限、
+SSE 截断阈值边界与计数透传、SSE 渐进帧不计入读体上限、SSE 接收总量安全阀、
 慢滴流与头部停滞的总预算超时、末块到点打捞的完整交付、
 持续就绪流的周期性墙钟复查、错误体读取超时与传输错误的状态码归约。
 网络层经 httpx.MockTransport 模拟，不触达真实 API。
@@ -20,6 +20,7 @@ import httpx
 import pytest
 
 import seedream_mcp.config._model as config_model
+import seedream_mcp.utils.io.sse as sse_parser_module
 from seedream_mcp.client._http import _ERROR_BODY_BYTE_LIMIT as _ERROR_BODY_CAP
 from seedream_mcp.client._http import _ERROR_JSON_PARSE_LIMIT
 from seedream_mcp.client import SeedreamClient
@@ -572,6 +573,50 @@ async def test_stream_b64_json_progressive_frames_exempt_from_body_limit(no_slee
     assert result["status"] == "completed"
     assert [len(item["b64_json"]) for item in result["data"]] == [b64_chars] * 15
     assert result["truncated_events"] == 0
+
+
+@pytest.mark.parametrize("response_format", ["url", "b64_json"])
+async def test_stream_progressive_frames_over_wire_limit_fail_fast(
+    monkeypatch: pytest.MonkeyPatch, no_sleep: None, response_format: str
+) -> None:
+    """高速倾倒的渐进帧使接收总量超过安全阀时抛无状态码的 SeedreamAPIError，不按超时重试。
+
+    安全阀等于读体上限加忽略事件额度，url 与 b64_json 两种投影下同为叠加形态。
+    无安全阀时该流零产出直到 api_timeout，按超时重试并对已计费的生成请求多发一次。
+    """
+    _patch_single_image_bytes(monkeypatch, 100_000)
+    monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", 64 * 1024)
+    config = SeedreamConfig(api_key="k", max_retries=1, api_timeout=1)
+    byte_limit = config.effective_response_body_limit(
+        response_format=response_format, max_image_count=1
+    )
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        del request
+        attempts += 1
+
+        async def _stream() -> AsyncIterator[bytes]:
+            frame = _partial_image_event(64 * 1024)
+            while True:
+                yield frame
+
+        return httpx.Response(200, content=_stream(), headers={"content-type": "text/event-stream"})
+
+    async with SeedreamClient(config) as client:
+        await _install_mock_transport(client, _handler)
+
+        with pytest.raises(SeedreamAPIError, match="SSE 响应流接收字节超限") as exc_info:
+            await client._call_api(
+                "text_to_image",
+                {"prompt": "p", "stream": True, "response_format": response_format},
+                per_request_image_count=1,
+            )
+
+    assert exc_info.value.status_code is None
+    assert str(byte_limit + 64 * 1024) in exc_info.value.message
+    assert attempts == 1
 
 
 async def test_success_body_large_json_parses_from_bytearray(
