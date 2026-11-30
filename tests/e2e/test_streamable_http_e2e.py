@@ -1,11 +1,12 @@
-"""streamable-http 端到端测试：经 httpx ASGITransport 驱动真实 ASGI 栈。
+"""streamable-http 端到端测试：经 httpx ASGITransport 或真端口 uvicorn 驱动真实 ASGI 栈。
 
-覆盖 Bearer 鉴权、请求体上限、健康检查等中间件集成，tools/call 平铺参数反序列化
-与 CallToolResult 返回，SDK 内层 DNS rebinding 防护按绑定地址重配，以及真端口
-uvicorn 生产启动器冒烟。
+覆盖 Bearer 鉴权、请求体上限、健康检查等中间件集成，
+tools/call 平铺参数反序列化与 CallToolResult 返回，
+SDK 内层 DNS rebinding 防护按绑定地址重配，
+以及真端口 uvicorn 生产启动器冒烟与逃逸异常单条记录。
 
 httpx.ASGITransport 不驱动 ASGI lifespan，触达 MCP 应用的用例以共享
-_asgi_fakes._LifespanManager 显式运行 session_manager 生命周期；401/413 由中间件
+_asgi_fakes._LifespanManager 显式运行 session_manager 生命周期。401/413 由中间件
 在应用前短路，不依赖 lifespan。
 """
 
@@ -14,10 +15,12 @@ import json
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 
 import seedream_mcp.server.runtime as runtime
 import seedream_mcp.server.transport as transport_module
@@ -27,6 +30,7 @@ from seedream_mcp.server.transport import _transport_security_for_host
 from seedream_mcp.utils.core.errors import SeedreamValidationError
 
 from _lib.asgi_fakes import _LifespanManager, _assemble_streamable_http_app, build_transport_app
+from _lib.log_fakes import capturing_call_id_records, is_real_call_id, records_with
 from _lib.web_fixtures import web_asgi_client
 
 # MCPServer streamable-http 默认 MCP 端点路径。
@@ -466,20 +470,28 @@ async def test_smoke_wait_fails_fast_when_server_thread_dies(
     assert time.monotonic() - started < 5.0
 
 
-@pytest.mark.slow
-async def test_run_streamable_http_sse_smoke_and_graceful_shutdown(
-    monkeypatch: pytest.MonkeyPatch, reset_http_app_state: None
-) -> None:
-    """生产启动器真端口冒烟：默认 SSE 模式完成工具列表后优雅关闭无异常无挂起。
+@dataclass
+class _RunningServer:
+    """真端口生产启动器句柄：就绪端口、服务线程、捕获的 uvicorn.Server 与线程抛出的异常。"""
 
-    run_streamable_http 在后台线程以真实 uvicorn 监听随机端口，全链走生产代码；
-    端口被抢等监听未就绪时收尾线程并换端口重试一次，两次失败才判失败。断言
-    serverInfo.version 为项目版本号，置 should_exit 后以 30 秒上限 join 线程
-    防关闭链挂死。
+    port: int
+    thread: threading.Thread
+    servers: list[uvicorn.Server]
+    thread_errors: list[BaseException]
+
+    def stop(self) -> None:
+        """置 should_exit 并以 30 秒上限 join 线程，防关闭链挂死。"""
+        for server in self.servers:
+            server.should_exit = True
+        self.thread.join(timeout=30.0)
+
+
+async def _start_production_server(monkeypatch: pytest.MonkeyPatch) -> _RunningServer:
+    """后台线程经 run_streamable_http 启动生产栈并等待端口可连接。
+
+    uvicorn.Server 替换为捕获子类以回收 should_exit 句柄。端口被抢等监听未就绪时
+    收尾线程并换端口重试一次。
     """
-    import uvicorn
-    from mcp.client import Client
-
     created_servers: list[uvicorn.Server] = []
 
     class _CapturingServer(uvicorn.Server):
@@ -493,7 +505,7 @@ async def test_run_streamable_http_sse_smoke_and_graceful_shutdown(
     thread: threading.Thread | None = None
     listening = False
     port = 0
-    for attempt in range(2):
+    for _ in range(2):
         port = _pick_free_port()
         thread, listening = await _start_smoke_server_and_wait(port, thread_errors)
         if listening:
@@ -507,10 +519,24 @@ async def test_run_streamable_http_sse_smoke_and_graceful_shutdown(
         pytest.fail("streamable-http 冒烟服务器未在时限内开始监听")
 
     assert thread is not None
+    return _RunningServer(port, thread, created_servers, thread_errors)
+
+
+@pytest.mark.slow
+async def test_run_streamable_http_sse_smoke_and_graceful_shutdown(
+    monkeypatch: pytest.MonkeyPatch, reset_http_app_state: None
+) -> None:
+    """生产启动器真端口冒烟：默认 SSE 模式完成工具列表后优雅关闭无异常无挂起。
+
+    run_streamable_http 在后台线程以真实 uvicorn 监听随机端口，全链走生产代码。
+    """
+    from mcp.client import Client
+
+    running = await _start_production_server(monkeypatch)
 
     try:
         async with Client(
-            f"http://127.0.0.1:{port}/mcp", mode="legacy", read_timeout_seconds=10.0
+            f"http://127.0.0.1:{running.port}/mcp", mode="legacy", read_timeout_seconds=10.0
         ) as client:
             server_info = client.server_info
             assert server_info is not None
@@ -518,12 +544,54 @@ async def test_run_streamable_http_sse_smoke_and_graceful_shutdown(
             tools = await client.list_tools()
             assert len(tools.tools) == 7
 
-        assert created_servers, "uvicorn.Server 未按生产路径构造"
-        created_servers[-1].should_exit = True
+        assert running.servers, "uvicorn.Server 未按生产路径构造"
+        running.servers[-1].should_exit = True
     finally:
-        for created in created_servers:
-            created.should_exit = True
-        thread.join(timeout=30.0)
+        running.stop()
 
-    assert not thread.is_alive(), "run_streamable_http 优雅关闭链挂起"
-    assert thread_errors == []
+    assert not running.thread.is_alive(), "run_streamable_http 优雅关闭链挂起"
+    assert running.thread_errors == []
+
+
+@pytest.mark.slow
+async def test_run_streamable_http_logs_escaped_exception_once(
+    monkeypatch: pytest.MonkeyPatch, reset_http_app_state: None
+) -> None:
+    """生产启动器真端口：响应已开始后的逃逸异常恰记一条带真实 call_id 的 ERROR。
+
+    uvicorn 对同一异常的「Exception in ASGI application」重复记录被 uvicorn.error 过滤器丢弃。
+    真端口链路锁定项目记录与 uvicorn 记录同处一个请求 task 上下文。
+    """
+    failure = RuntimeError("mid-stream failure")
+
+    class _EscapingEndpoint:
+        """发出响应头后抛出预设异常的裸 ASGI 端点。"""
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            del scope, receive
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            raise failure
+
+    # 注册须先于服务线程启动：路由表在 streamable_http_app 构造时一次性拷贝。
+    probe_path = "/probe/escaped-exception"
+    runtime.mcp.custom_route(probe_path, methods=["GET"], include_in_schema=False)(
+        _EscapingEndpoint()
+    )
+    records: list[Any] = []
+    with capturing_call_id_records(records, level="ERROR"):
+        running = await _start_production_server(monkeypatch)
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", running.port)
+            writer.write(f"GET {probe_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii"))
+            await writer.drain()
+            # uvicorn 先记录逃逸异常再关闭传输，读到 EOF 时记录已落定。
+            response = await asyncio.wait_for(reader.read(), timeout=10.0)
+            writer.close()
+        finally:
+            running.stop()
+
+    assert response.startswith(b"HTTP/1.1 200"), response[:64]
+    (escaped_record,) = records_with(records, "未捕获异常")
+    assert is_real_call_id(escaped_record["extra"]["call_id"])
+    assert escaped_record["exception"].value is failure
+    assert records_with(records, "Exception in ASGI application") == []

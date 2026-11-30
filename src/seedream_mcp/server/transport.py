@@ -3,6 +3,7 @@
 包含请求体大小限制、大请求体并发准入、Bearer 鉴权、健康检查、回环与非回环 Host 头防护、
 Web 操作台同源 Origin 与跨站 Sec-Fetch 校验、内层异常边界与最外层调用关联作用域九个 ASGI 中间件，
 /.well-known/mcp 端点发现 303 重定向路由，以及 streamable-http 监听与 TLS 配置。
+uvicorn.error 上的过滤器丢弃 uvicorn 对本项目已记录逃逸异常的重复记录。
 中间件经 Starlette add_middleware 装配到 MCPServer 的 streamable_http_app 外层，
 按装配逆序执行。
 MCPServer 实例 mcp 与共享资源清理函数在调用时从 runtime 模块延迟导入。
@@ -14,8 +15,10 @@ import argparse
 import asyncio
 import hmac
 import ipaddress
+import logging
 import ssl
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
@@ -292,12 +295,17 @@ async def _reject_host(send: Send, scope_type: str) -> None:
         await _send_rejection(send, 403, "invalid_host", "Host not allowed")
 
 
-async def _send_best_effort(response: Awaitable[None]) -> None:
-    """尽力发送短路响应，死连接上的直发失败降为 debug 静默，不冒泡为 ERROR 级 500。"""
+async def _send_best_effort(response: Awaitable[None]) -> bool:
+    """尽力发送响应，死连接上的直发失败降为 debug 静默，返回是否送达。
+
+    不登记逃逸的 BaseException：拒绝直发路径无已记录的原异常，登记会滤掉 uvicorn 的唯一记录。
+    """
     try:
         await response
     except Exception:
-        logger.debug("短路响应直发失败，连接可能已关闭")
+        logger.debug("响应直发失败，连接可能已关闭")
+        return False
+    return True
 
 
 # ==================== ASGI 中间件 ====================
@@ -913,13 +921,26 @@ class _LoopbackHostGuardMiddleware:
 # 未捕获异常的 ERROR 文案，异常边界与最外层调用关联作用域共用。
 _UNCAUGHT_EXCEPTION_LOG_MESSAGE = "streamable-http 请求处理未捕获异常"
 
+# 本请求腿上抛到 uvicorn 的逃逸异常，所代表的未捕获异常已记录，不随调用关联作用域退出恢复。
+# uvicorn 在同一 task 上下文内重复记录该异常，过滤器据此按同一性丢弃。
+_ESCAPED_EXCEPTION: ContextVar[BaseException | None] = ContextVar(
+    "seedream_escaped_exception", default=None
+)
+
+
+def _log_escaped_exception(exc: BaseException) -> None:
+    """记录逃逸异常，已登记的同一异常不重复记录。"""
+    if _ESCAPED_EXCEPTION.get() is not exc:
+        logger.opt(exception=exc).error(_UNCAUGHT_EXCEPTION_LOG_MESSAGE)
+
 
 class _ErrorBoundaryMiddleware:
     """内层未捕获异常转 500 响应的边界中间件。
 
     所有部署均装配：位于 CORS 之内补发 500，错误状态与响应体经放行头跨源可读。
-    响应未开始时记录带堆栈的 ERROR 并补发 500，不上抛。响应已开始后无法补发，
-    不记录直接上抛，交最外层调用关联作用域记录。
+    响应未开始时记录带堆栈的 ERROR 并补发 500，补发失败重抛原异常。
+    补发期间逃逸的取消等 BaseException 不记录，登记后原样上抛。
+    响应已开始后无法补发，不记录直接上抛，交最外层调用关联作用域记录。
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -939,13 +960,25 @@ class _ErrorBoundaryMiddleware:
 
         try:
             await self.app(scope, receive, send_wrapper)
-        except Exception:
+        except Exception as exc:
             if response_started:
                 raise
-            logger.opt(exception=True).error(_UNCAUGHT_EXCEPTION_LOG_MESSAGE)
-            await _send_asgi_json(
-                send, 500, flat_error_body("internal_error", "Internal server error")
-            )
+            _log_escaped_exception(exc)
+            try:
+                delivered = await _send_best_effort(
+                    _send_asgi_json(
+                        send, 500, flat_error_body("internal_error", "Internal server error")
+                    )
+                )
+            except BaseException as escaped:
+                # 取消等 BaseException 不记录，原样上抛并登记：uvicorn 重复记录携带的是它而非原异常。
+                _ESCAPED_EXCEPTION.set(escaped)
+                raise
+            if not delivered:
+                # 重抛须留在 except 块本体：在发送助手内重抛会把 send 异常写进原异常的 __context__。
+                # 仅上抛时登记：补发成功则异常不出本层，上下文不留其引用。
+                _ESCAPED_EXCEPTION.set(exc)
+                raise
 
 
 class _AppHostGuardMiddleware:
@@ -1143,10 +1176,11 @@ class _WebOriginGuardMiddleware:
 class _CallIdScopeMiddleware:
     """ASGI 链最外层开调用关联作用域：传输层失败行与分发层 handler 行同 ID 配对，每请求腿一 ID 内层复用。
 
-    SDK 会话 serve_loop 任务继承开场 POST 腿的 ID，
-    「Session … crashed」等会话生命周期行挂开场 POST 腿的 ID（SDK 内部 spawn，无 context 参数），
+    SDK 内部 spawn serve_loop 时不传 context 参数，会话 task 因此继承开场 POST 腿的 ID，
+    「Session … crashed」等会话生命周期行挂开场 POST 腿的 ID。
     逐请求 handler 归因不受影响。
     逃逸到本层的 Exception 在作用域内记录带堆栈的 ERROR 后原样上抛。
+    内层已登记的同一异常不重复记录。
     取消等 BaseException 不记录，原样上抛。
     """
 
@@ -1160,9 +1194,27 @@ class _CallIdScopeMiddleware:
         with call_id_scope():
             try:
                 await self.app(scope, receive, send)
-            except Exception:
-                logger.opt(exception=True).error(_UNCAUGHT_EXCEPTION_LOG_MESSAGE)
+            except Exception as exc:
+                _log_escaped_exception(exc)
+                _ESCAPED_EXCEPTION.set(exc)
                 raise
+
+
+class _UvicornDuplicateExceptionFilter(logging.Filter):
+    """只丢弃 uvicorn.error 对本项目已记录逃逸异常的重复记录的过滤器。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return exc is None or _ESCAPED_EXCEPTION.get() is not exc
+
+
+def _install_uvicorn_duplicate_filter() -> None:
+    """向 uvicorn.error 挂重复记录过滤器，重复调用不叠加。"""
+    uvicorn_error_logger = logging.getLogger("uvicorn.error")
+    if not any(
+        isinstance(item, _UvicornDuplicateExceptionFilter) for item in uvicorn_error_logger.filters
+    ):
+        uvicorn_error_logger.addFilter(_UvicornDuplicateExceptionFilter())
 
 
 # ==================== streamable-http 中间件装配 ====================
@@ -1519,11 +1571,13 @@ def run_streamable_http(
         ssl_kwargs["ssl_keyfile"] = ssl_keyfile
         ssl_kwargs["ssl_context_factory"] = _tls12_ssl_context_factory
         logger.info("streamable-http 已启用 TLS，最低协议版本 TLS 1.2")
-    # uvicorn 缺省无限等待连接排空，长开 SSE 流会使 serve() 在 SIGTERM 后永不返回；
+    # uvicorn 缺省无限等待连接排空，长开 SSE 流会使 serve() 在 SIGTERM 后永不返回。
     # 取有界超时，超时后取消在途连接并进入本函数的退出清理。
     # log_config=None 跳过 uvicorn 内置 dictConfig，uvicorn.* 日志传播到 root
     # logger 经 InterceptHandler 汇入 loguru：access log 不再写 stdout 独立通道，
     # 控制字符防护与文件日志通道对 uvicorn 日志同样生效。
+    # uvicorn 对已记录逃逸异常的重复记录经 uvicorn.error 上的过滤器丢弃。
+    _install_uvicorn_duplicate_filter()
     server = uvicorn.Server(
         uvicorn.Config(
             app,

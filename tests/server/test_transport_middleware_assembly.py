@@ -22,6 +22,7 @@ from starlette.types import Message, Receive, Send
 from _lib.log_fakes import (
     assert_single_shared_real_call_id,
     capture_loguru_messages,
+    capture_loguru_records,
     capturing_call_id_records,
 )
 import seedream_mcp.server.transport as transport_module
@@ -724,6 +725,8 @@ async def test_error_boundary_converts_inner_exception_to_500() -> None:
     payload = json.loads(sent[1]["body"])
     assert payload["error"] == "internal_error"
     assert payload["error_description"] == "Internal server error"
+    # 补发 500 成功时异常不出边界，不登记。
+    assert transport_module._ESCAPED_EXCEPTION.get() is None
 
 
 async def test_error_boundary_reraises_after_response_started() -> None:
@@ -750,6 +753,40 @@ async def test_error_boundary_reraises_after_response_started() -> None:
         "http.response.body",
     ]
     assert records == []
+
+
+async def test_error_boundary_reraises_original_when_500_send_fails() -> None:
+    """补发 500 时 send 抛错：先尝试发出 500 起始帧，再重抛原异常且其 __context__ 不带 send 异常。"""
+    failure = RuntimeError("boom")
+    attempts: list[Message] = []
+
+    async def downstream(scope: Any, receive: Any, send: Any) -> None:
+        del scope, receive, send
+        raise failure
+
+    async def send(message: Message) -> None:
+        attempts.append(message)
+        raise ConnectionResetError("client gone")
+
+    middleware = _ErrorBoundaryMiddleware(downstream)
+    records: list[dict[str, Any]] = []
+    with capture_loguru_records(records):
+        with pytest.raises(RuntimeError) as exc_info:
+            await middleware({"type": "http", "path": "/mcp"}, cast(Receive, None), send)
+
+    assert exc_info.value is failure
+    assert failure.__context__ is None
+    # 上抛的异常已登记，外层据同一性不重复记录。
+    assert transport_module._ESCAPED_EXCEPTION.get() is failure
+    assert [message["type"] for message in attempts] == ["http.response.start"]
+    assert attempts[0]["status"] == 500
+    errors = [record for record in records if record["level"].name == "ERROR"]
+    assert len(errors) == 1
+    assert "未捕获异常" in errors[0]["message"]
+    assert errors[0]["exception"].value is failure
+    assert any(
+        record["level"].name == "DEBUG" and "直发失败" in record["message"] for record in records
+    )
 
 
 async def test_error_boundary_passes_non_http_scope_through() -> None:
@@ -3754,7 +3791,7 @@ async def test_request_body_limit_early_reject_swallows_send_failure() -> None:
     with capture_loguru_messages(records, level="DEBUG"):
         await middleware(scope, cast(Receive, None), send)
 
-    assert any("短路响应直发失败" in record for record in records)
+    assert any("响应直发失败" in record for record in records)
 
 
 async def test_send_rejection_swallows_dead_connection_send_failure() -> None:
@@ -3768,4 +3805,4 @@ async def test_send_rejection_swallows_dead_connection_send_failure() -> None:
     with capture_loguru_messages(records, level="DEBUG"):
         await transport_module._send_rejection(send, 403, "invalid_host", "Host not allowed")
 
-    assert any("短路响应直发失败" in record for record in records)
+    assert any("响应直发失败" in record for record in records)

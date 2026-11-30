@@ -1,18 +1,19 @@
 """streamable-http 传输选项与鉴权中间件测试。
 
 覆盖 CLI 启动守卫、Bearer 鉴权中间件、绑定地址的传输安全派生、
-传输关闭行为与 ASGI 调用关联作用域。
+传输关闭行为、ASGI 调用关联作用域与 uvicorn.error 重复记录过滤。
 """
 
 import asyncio
 import json
+import logging
 import re
 from argparse import Namespace
 from typing import Any, cast
 
 import httpx
 import pytest
-from starlette.types import Message, Receive, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import seedream_mcp.server.bootstrap as bootstrap_module
 import seedream_mcp.server.cli as cli
@@ -1063,6 +1064,8 @@ async def test_error_boundary_log_shares_call_id_with_handler_line() -> None:
     (boundary_record,) = records_with(records, "未捕获异常")
     assert boundary_record["exception"] is not None
     assert boundary_record["exception"].value is failure
+    # 补发 500 成功时异常不出边界，不登记。
+    assert transport_module._ESCAPED_EXCEPTION.get() is None
 
 
 async def test_call_id_scope_logs_escaped_failure_after_response_started() -> None:
@@ -1093,6 +1096,148 @@ async def test_call_id_scope_logs_escaped_failure_after_response_started() -> No
     assert escaped_record["exception"] is not None
     assert escaped_record["exception"].value is exc_info.value
     assert [message["type"] for message in sent] == ["http.response.start"]
+    # 上抛的异常已登记，uvicorn.error 过滤器据此丢弃其重复记录。
+    assert transport_module._ESCAPED_EXCEPTION.get() is exc_info.value
+
+
+async def test_call_id_scope_skips_logging_when_boundary_already_logged() -> None:
+    """边界已记录的异常经补发失败重抛到最外层：同一异常不重复记录，恰记一条带真实 call_id 的 ERROR。"""
+    records: list[Any] = []
+    failure = RuntimeError("boom")
+
+    async def send(message: Message) -> None:
+        del message
+        raise ConnectionResetError("client gone")
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        del scope, receive
+        with call_id_scope():
+            get_logger().info("handler-stage-probe")
+        raise failure
+
+    middleware = transport_module._CallIdScopeMiddleware(
+        transport_module._ErrorBoundaryMiddleware(downstream)
+    )
+
+    with capturing_call_id_records(records):
+        with pytest.raises(RuntimeError) as exc_info:
+            await middleware({"type": "http", "headers": []}, cast(Receive, None), cast(Send, send))
+
+    assert exc_info.value is failure
+    assert_single_shared_real_call_id(records, "未捕获异常", "handler-stage-probe")
+    (escaped_record,) = records_with(records, "未捕获异常")
+    assert escaped_record["exception"] is not None
+    assert escaped_record["exception"].value is failure
+
+
+def _collect_uvicorn_error(monkeypatch: pytest.MonkeyPatch) -> list[logging.LogRecord]:
+    """uvicorn.error 的记录只进收集器并返回，同时装配重复记录过滤器。换下容器使两者不跨用例泄漏。"""
+    collected: list[logging.LogRecord] = []
+
+    class _Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            collected.append(record)
+
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(uvicorn_error, "filters", list(uvicorn_error.filters))
+    monkeypatch.setattr(uvicorn_error, "handlers", [])
+    monkeypatch.setattr(uvicorn_error, "propagate", False)
+    uvicorn_error.addHandler(_Collector())
+    transport_module._install_uvicorn_duplicate_filter()
+    return collected
+
+
+async def _cancel_while_send_blocked(
+    app: ASGIApp, scope: Scope
+) -> tuple[BaseException, BaseException | None]:
+    """send 进入后永久阻塞模拟背压，请求 task 就地被取消。
+
+    返回逃逸的取消异常与当时的登记。uvicorn 形态的记录发往 uvicorn.error，过滤器须先经 _collect_uvicorn_error 装配。
+    """
+    send_entered = asyncio.Event()
+    writable = asyncio.Event()
+    escaped: list[BaseException] = []
+    registered: list[BaseException | None] = []
+
+    async def send(message: Message) -> None:
+        del message
+        send_entered.set()
+        await writable.wait()
+
+    async def uvicorn_run_asgi(scope: Scope, receive: Receive, send: Send) -> None:
+        """占 uvicorn run_asgi 的位置：逃逸异常按 uvicorn 形态记录，另上抛供用例断言。"""
+        try:
+            await app(scope, receive, send)
+        except BaseException as exc:
+            escaped.append(exc)
+            registered.append(transport_module._ESCAPED_EXCEPTION.get())
+            logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=exc)
+            raise
+
+    task = asyncio.create_task(uvicorn_run_asgi(scope, cast(Receive, None), cast(Send, send)))
+    await asyncio.wait_for(send_entered.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (cancelled,) = escaped
+    assert isinstance(cancelled, asyncio.CancelledError)
+    return cancelled, registered[0]
+
+
+async def test_cancellation_during_boundary_500_send_logs_original_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """补发 500 卡住时请求 task 被取消：取消异常不记录、登记后原样上抛，原异常恰记一条 ERROR，
+    uvicorn 对取消异常的「Exception in ASGI application」被过滤器丢弃。"""
+    collected = _collect_uvicorn_error(monkeypatch)
+    failure = RuntimeError("boom")
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        del scope, receive, send
+        raise failure
+
+    app = transport_module._CallIdScopeMiddleware(
+        transport_module._ErrorBoundaryMiddleware(downstream)
+    )
+    records: list[Any] = []
+    with capturing_call_id_records(records):
+        cancelled, registered = await _cancel_while_send_blocked(
+            app, {"type": "http", "headers": []}
+        )
+
+    # 登记的是 uvicorn 将携带的取消异常本身，过滤器据同一性丢弃其重复记录。
+    assert registered is cancelled
+    assert collected == []
+    (error,) = [record for record in records if record["level"].name == "ERROR"]
+    assert "未捕获异常" in error["message"]
+    assert error["exception"].value is failure
+
+
+async def test_cancellation_during_rejection_send_keeps_uvicorn_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """拒绝直发 401 卡住时请求 task 被取消：无已记录的原异常，取消异常不登记，
+    uvicorn 的「Exception in ASGI application」是唯一记录，不被过滤器丢弃。"""
+    collected = _collect_uvicorn_error(monkeypatch)
+
+    async def downstream(scope, receive, send):  # type: ignore[no-untyped-def]
+        raise AssertionError("未鉴权请求不应进入下游")
+
+    app = transport_module._CallIdScopeMiddleware(
+        transport_module._ErrorBoundaryMiddleware(
+            transport_module._BearerTokenAuthMiddleware(downstream, "s3cret")
+        )
+    )
+    records: list[Any] = []
+    with capturing_call_id_records(records):
+        cancelled, registered = await _cancel_while_send_blocked(
+            app, {"type": "http", "path": "/mcp", "headers": []}
+        )
+
+    assert registered is None
+    (record,) = collected
+    assert record.exc_info is not None and record.exc_info[1] is cancelled
+    assert [item for item in records if item["level"].name == "ERROR"] == []
 
 
 async def test_call_id_scope_logs_failure_outside_error_boundary() -> None:
@@ -1141,3 +1286,88 @@ async def test_call_id_scope_reraises_cancellation_without_logging() -> None:
             await middleware({"type": "http", "headers": []}, cast(Receive, None), cast(Send, None))
 
     assert stage_call_ids(records, "未捕获异常") == []
+
+
+async def test_uvicorn_duplicate_filter_drops_only_logged_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn.error 过滤器只丢弃与已登记逃逸异常同一的记录。
+
+    并发 task 各丢各的且登记互不可见。
+    """
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    collected = _collect_uvicorn_error(monkeypatch)
+
+    def carried_exceptions() -> list[BaseException | None]:
+        """收集器收到的各记录所携带的异常，无异常记录为 None。"""
+        return [record.exc_info[1] if record.exc_info else None for record in collected]
+
+    def register(exc: BaseException) -> None:
+        """按中间件上抛路径的次序：先记录后登记。"""
+        transport_module._log_escaped_exception(exc)
+        transport_module._ESCAPED_EXCEPTION.set(exc)
+
+    project_logged = RuntimeError("logged by project")
+    never_logged = RuntimeError("never logged by project")
+    cancelled = asyncio.CancelledError()
+    project_records: list[str] = []
+    with capture_loguru_messages(project_records):
+        register(project_logged)
+        uvicorn_error.error("Exception in ASGI application", exc_info=project_logged)
+        uvicorn_error.error("Exception in ASGI application", exc_info=never_logged)
+        uvicorn_error.error("Exception in ASGI application", exc_info=cancelled)
+        uvicorn_error.error("ASGI callable returned without completing response.")
+
+        assert carried_exceptions() == [never_logged, cancelled, None]
+
+        first = RuntimeError("first")
+        second = RuntimeError("second")
+        collected.clear()
+
+        async def register_then_report(own: BaseException, other: BaseException) -> None:
+            register(own)
+            uvicorn_error.error("Exception in ASGI application", exc_info=own)
+            uvicorn_error.error("Exception in ASGI application", exc_info=other)
+
+        async def report_other_then_register(other: BaseException, own: BaseException) -> None:
+            # 先报对方已登记的异常再登记自己：共享登记表会在此处错误丢弃对方。
+            uvicorn_error.error("Exception in ASGI application", exc_info=other)
+            register(own)
+            uvicorn_error.error("Exception in ASGI application", exc_info=own)
+
+        await asyncio.gather(
+            register_then_report(first, second), report_other_then_register(first, second)
+        )
+
+    # 各 task 只丢弃自己登记的异常。
+    assert {id(exc) for exc in carried_exceptions()} == {id(first), id(second)}
+    # 子 task 的登记不回写本 task。
+    assert transport_module._ESCAPED_EXCEPTION.get() is project_logged
+    # 项目侧对三个相异异常各记一条，被丢弃的只是 uvicorn 侧的重复记录。
+    assert sum("未捕获异常" in message for message in project_records) == 3
+
+
+def test_install_uvicorn_duplicate_filter_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重复安装不叠加：uvicorn.error 上本模块的过滤器恰一个。"""
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(
+        uvicorn_error,
+        "filters",
+        [
+            item
+            for item in uvicorn_error.filters
+            if not isinstance(item, transport_module._UvicornDuplicateExceptionFilter)
+        ],
+    )
+
+    transport_module._install_uvicorn_duplicate_filter()
+    transport_module._install_uvicorn_duplicate_filter()
+
+    installed = [
+        item
+        for item in uvicorn_error.filters
+        if isinstance(item, transport_module._UvicornDuplicateExceptionFilter)
+    ]
+    assert len(installed) == 1
