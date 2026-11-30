@@ -93,8 +93,9 @@ _B64_JSON_PER_IMAGE_ENVELOPE = 4 * 1024
 # b64_json 响应体投影的响应级总信封余量：data 数组框架与 model/created/usage
 # 等字段，量级与 _SSE_EVENT_ENVELOPE_MARGIN 一致。
 _B64_JSON_RESPONSE_ENVELOPE_MARGIN = 4 * 1024
-# response_body_limit 缺省时 url 响应格式的结构性读取上限：响应仅含 JSON 信封
-# 与产图 URL 数组，满额百张签名 URL 也只数百 KB 量级，4MB 封顶留一个数量级余量。
+# response_body_limit 缺省时 url 响应格式的结构性固定上限：
+# 响应含产图 URL 数组与图层拆分的每层元数据及 OCR 树，满额百层也只数百 KB 量级，
+# 4MB 封顶留一个数量级余量。
 _URL_RESPONSE_BODY_LIMIT = 4 * 1024 * 1024
 # safety_identifier 显式配置值的长度上限：官方 API Reference 约束不超过 64 字符。
 _SAFETY_IDENTIFIER_MAX_LENGTH = 64
@@ -620,10 +621,10 @@ class SeedreamConfig:
 
         b64_json 按产图数上限乘「单图 base64 最坏展开加每图 JSON 信封余量」、
         另加响应级总信封余量——满额响应中途中止时计费已发生且图片不可恢复，
-        投影须覆盖合法最坏。url 响应仅含 JSON 信封与 URL 数组，取结构性固定上限。
+        投影须覆盖合法最坏。url 响应不含图片字节，取结构性固定上限。
         text_recognition 等无上界字段超出近似档时依赖单图基准相对真实图大小的富余，
         严格覆盖须显式配置 response_body_limit。
-        消费方（客户端读体上限）统一取此单点。
+        客户端读体上限统一取此单点。
         """
         if self.response_body_limit is not None:
             return self.response_body_limit
