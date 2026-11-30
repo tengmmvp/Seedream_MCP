@@ -2,7 +2,7 @@
 
 | 项             | 值                                                                             |
 | -------------- | ------------------------------------------------------------------------------ |
-| **版本**       | v1.11                                                                          |
+| **版本**       | v1.12                                                                          |
 | **适用范围**   | src/seedream_mcp、src/seedream_cli、tests、scripts、docs、仓库根工程文件       |
 | **规范关键词** | 须＝强制；禁止＝强制不做；仅允许＝封闭集合；应当＝无充分理由须遵守；可以＝可选 |
 | **行文**       | 遵循 docs/development/writing-guide.md；模块路径省略 `seedream_mcp.` 前缀      |
@@ -110,7 +110,7 @@ utils 组内方向：`model` 为组内叶子，`core` 依赖 `model`，`io` 与 
 
 - 意图：协议适配单点集中——注册逻辑不散落，审查一处看全。
 - 规则：
-  - 平铺参数签名镜像、inputSchema 收紧（`_tighten_flat_tool_schemas`）、outputSchema 注解、prompts 与 resources 的全部 `@mcp` 装饰注册，仅允许发生在 `server/_registration.py`。
+  - 平铺参数签名镜像、inputSchema 收紧（`_tighten_flat_tool_schemas`）、可选字符串字段 JSON 预解析跳过（`_skip_json_pre_parse_for_optional_str`）、outputSchema 注解、prompts 与 resources 的全部 `@mcp` 装饰注册，仅允许发生在 `server/_registration.py`。
   - skills 的常量、路径锚定与读取函数（含 `_read_packaged_text`）位于 `server/skills.py`（无装饰器）。
   - skill 资源 handler 与 `_skill_manifest_payload` 缓存全局位于 `server/_registration.py`。
 
@@ -284,6 +284,7 @@ utils 组内方向：`model` 为组内叶子，`core` 依赖 `model`，`io` 与 
 
 | 版本      | 日期       | 要点                                                                                                                                                                                                                                                                                                     |
 | --------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| v1.12     | 2026-11-29 | S4 增列可选字符串字段 JSON 预解析跳过（`_skip_json_pre_parse_for_optional_str`），与 inputSchema 收紧并列限定在 `server/_registration.py`                                                                                                                                                                |
 | v1.11     | 2026-11-11 | D1 表 tools.runners 允许目标增列 utils.core：调用关联作用域（utils.core.logs 的 call_id_scope）在 SDK 分发层与 Web 端点分配、runners 层兜底导入；守护 \_ALLOWED_MODULE_DEPS 同步                                                                                                                         |
 | v1.10     | 2026-10-28 | runner 失败码 BROWSE_FAILED_ERROR_TYPE / MODEL_INFO_FAILED_ERROR_TYPE 上收 definitions/conventions，handler 生产侧与 webapp/\_responses 两侧同引；守护测试更名 test_error_type_slot_values_registered，语义调整为 error_type 槽位取值同源校验                                                            |
 | v1.9      | 2026-10-26 | 并行生成上限 MAX_PARALLEL_REQUEST_COUNT 上收 definitions/conventions，validators 改为引用并同步全部消费方导入，单点定义入 test_consistency_guards 守护                                                                                                                                                   |
