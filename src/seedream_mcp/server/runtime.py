@@ -5,13 +5,15 @@ app_lifespan 引用计数单例、活动与退役资源状态、同步与异步�
 _registration 导入 mcp 完成工具、资源与 prompt 注册，包门面 __init__ 再导出
 本模块符号；transport 模块直接从本模块导入 mcp 与清理函数，避免经包门面
 形成反向依赖。
+
+SDK 私有路由表助手是 Web 路由注册与端点发现路由共用的幂等复查面。
 """
 
 from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator, Protocol
 
@@ -608,3 +610,34 @@ def rebind_request_state_security(
     # 直接落 None 会使滚动重启拒解封旧 state 并停止绑定服务身份。
     boundary._audience = policy.audience if policy.audience is not None else SERVER_NAME
     return True
+
+
+# ==================== SDK 私有路由表 ====================
+
+
+def locate_custom_routes(server: object) -> Sequence[Any] | None:
+    """返回 server 的 SDK 私有路由表活体引用，属性缺失时记 ERROR 并返回 None。"""
+    routes: Sequence[Any] | None = getattr(server, "_custom_starlette_routes", None)
+    if routes is None:
+        logger.error(
+            "SDK 私有路由表 mcp._custom_starlette_routes 缺失，跳过路由幂等复查，请适配新版 MCP SDK"
+        )
+        return None
+    return routes
+
+
+def custom_route_registered(
+    routes: Sequence[Any] | None, path: str, methods: Iterable[str]
+) -> bool:
+    """判定表中是否有同路径且覆盖候选全部方法的路由。
+
+    routes 为 None 视作空表。路由的 methods 为假值时视作覆盖任意方法，否则候选方法集须为其子集。
+    """
+    wanted = set(methods)
+    for route in routes or ():
+        if getattr(route, "path", None) != path:
+            continue
+        served = getattr(route, "methods", None)
+        if not served or wanted <= set(served):
+            return True
+    return False

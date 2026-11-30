@@ -6,7 +6,7 @@ Web 操作台同源 Origin 与跨站 Sec-Fetch 校验、内层异常边界与最
 uvicorn.error 上的过滤器丢弃 uvicorn 对本项目已记录逃逸异常的重复记录。
 中间件经 Starlette add_middleware 装配到 MCPServer 的 streamable_http_app 外层，
 按装配逆序执行。
-MCPServer 实例 mcp 与共享资源清理函数在调用时从 runtime 模块延迟导入。
+MCPServer 实例 mcp、SDK 私有路由表助手与共享资源清理函数在调用时从 runtime 模块延迟导入。
 """
 
 from __future__ import annotations
@@ -1476,18 +1476,11 @@ async def _well_known_mcp_redirect(request: Request) -> Response:
 
 def _register_well_known_mcp_route() -> None:
     """注册 RFC 8615 端点发现重定向路由，幂等且须先于 streamable_http_app 调用。"""
-    from .runtime import mcp
+    from .runtime import custom_route_registered, locate_custom_routes, mcp
 
-    # 幂等复查依赖 SDK 私有路由表，探测缺失时与 webapp 侧同口径告警后照常注册。
-    custom_routes = getattr(mcp, "_custom_starlette_routes", None)
-    if custom_routes is None:
-        logger.error(
-            "SDK 私有路由表 mcp._custom_starlette_routes 缺失，跳过幂等复查，" "请适配新版 MCP SDK"
-        )
-    else:
-        for route in custom_routes:
-            if getattr(route, "path", None) == WELL_KNOWN_MCP_PATH:
-                return
+    existing = locate_custom_routes(mcp)
+    if custom_route_registered(existing, WELL_KNOWN_MCP_PATH, ["GET"]):
+        return
     mcp.custom_route(WELL_KNOWN_MCP_PATH, methods=["GET"], include_in_schema=False)(
         _well_known_mcp_redirect
     )

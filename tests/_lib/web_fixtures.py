@@ -5,6 +5,7 @@ streamable_http_app -> mount -> attach）构建传输栈，保证测试栈与生
 web_asgi_client 与 web_get 供 webapp 与传输 e2e 测试文件发起回环 ASGI 请求，
 web_post_raw 以原始请求体 POST 供请求体解析分支用例，_assert_structured_failure
 断言 browse 与 generate 端点共享的结构化失败信封；
+RouteCountingServer 为无私有路由表的 MCPServer 替身，供路由注册用例计数 custom_route 调用；
 drive_asgi_messages 直驱响应对象收集全部 ASGI 消息，asgi_start_headers 与
 asgi_body_bytes 自消息列取值；路由状态隔离 fixture 见 conftest 的 clean_web_routes；
 read_js_module_source 读取前端 JS 模块源文本、function_body 以列首 } 结构锚点取函数体源文本、
@@ -57,6 +58,21 @@ EXPECTED_WEB_PATHS = frozenset(
         WEB_API_IMAGE,
     }
 )
+
+
+class RouteCountingServer:
+    """无私有路由表的 MCPServer 替身：custom_route 调用即按路径计数。"""
+
+    def __init__(self) -> None:
+        self.custom_route_calls: list[str] = []
+
+    def custom_route(self, path: str, methods: Any = None, include_in_schema: bool = True) -> Any:
+        self.custom_route_calls.append(path)
+
+        def decorator(handler: Any) -> Any:
+            return handler
+
+        return decorator
 
 
 def build_web_app(

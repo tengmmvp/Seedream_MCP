@@ -13,6 +13,8 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import seedream_mcp.server.bootstrap as bootstrap_module
@@ -29,10 +31,12 @@ from _lib.log_fakes import (
     assert_single_shared_real_call_id,
     capturing_call_id_records,
     capture_loguru_messages,
+    capture_loguru_records,
     is_real_call_id,
     records_with,
     stage_call_ids,
 )
+from _lib.web_fixtures import RouteCountingServer
 
 
 def test_build_arg_parser_rejects_deprecated_sse_transport() -> None:
@@ -956,6 +960,57 @@ def test_register_well_known_mcp_route_is_idempotent() -> None:
     ]
 
     assert paths.count(transport_module.WELL_KNOWN_MCP_PATH) == 1
+
+
+async def test_register_well_known_mcp_route_registers_beside_host_method(
+    reset_http_app_state: None,
+) -> None:
+    """宿主已在端点发现路径注册了 POST 时，GET 重定向路由仍注册且两条各自服务。"""
+
+    async def _host_handler(request: Request) -> Response:
+        del request
+        return PlainTextResponse("host-handler")
+
+    server.mcp.custom_route(
+        transport_module.WELL_KNOWN_MCP_PATH, methods=["POST"], include_in_schema=False
+    )(_host_handler)
+    app = transport_module._build_streamable_app("127.0.0.1", True, "", False)
+
+    served = [
+        route.methods
+        for route in server.mcp._custom_starlette_routes
+        if route.path == transport_module.WELL_KNOWN_MCP_PATH
+    ]
+    assert served == [{"POST"}, {"GET", "HEAD"}]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        redirect = await client.get("/.well-known/mcp")
+        host = await client.post("/.well-known/mcp")
+
+    assert redirect.status_code == 303
+    assert redirect.headers["location"] == "/mcp"
+    assert host.status_code == 200
+    assert host.text == "host-handler"
+
+
+def test_register_well_known_mcp_route_registers_without_route_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """私有表缺失时每次调用都告警并照常注册，transport 侧不加身份守卫。"""
+    import seedream_mcp.server.runtime as runtime_module
+
+    fake = RouteCountingServer()
+    monkeypatch.setattr(runtime_module, "mcp", fake)
+    records: list[dict[str, Any]] = []
+    with capture_loguru_records(records, level="ERROR"):
+        transport_module._register_well_known_mcp_route()
+        transport_module._register_well_known_mcp_route()
+
+    assert fake.custom_route_calls == [transport_module.WELL_KNOWN_MCP_PATH] * 2
+    assert [record["message"] for record in records] == [
+        "SDK 私有路由表 mcp._custom_starlette_routes 缺失，跳过路由幂等复查，请适配新版 MCP SDK"
+    ] * 2
 
 
 # ==================== ASGI 调用关联作用域 ====================

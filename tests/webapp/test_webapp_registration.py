@@ -11,9 +11,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response
 
+from _lib.log_fakes import capture_loguru_records
 from _lib.web_fixtures import (
     EXPECTED_WEB_PATHS,
+    RouteCountingServer,
     build_web_app,
     make_images_root_unresolvable,
     prepare_static_dir,
@@ -21,35 +25,32 @@ from _lib.web_fixtures import (
     web_get,
     write_workspace_config,
 )
+from seedream_mcp.webapp.constants import WEB_API_BROWSE
 
 
 class _FakeServer:
-    """镜像 custom_route 与 _custom_starlette_routes 最小面的 MCPServer 替身。"""
+    """镜像 custom_route 与 _custom_starlette_routes 最小面的 MCPServer 替身，方法面同 Route。"""
 
     def __init__(self) -> None:
         self._custom_starlette_routes: list[Any] = []
 
     def custom_route(self, path: str, methods: Any = None, include_in_schema: bool = True) -> Any:
+        served = None if methods is None else {method.upper() for method in methods}
+        if served and "GET" in served:
+            served.add("HEAD")
+
         def decorator(handler: Any) -> Any:
-            self._custom_starlette_routes.append(SimpleNamespace(path=path, handler=handler))
+            self._custom_starlette_routes.append(
+                SimpleNamespace(path=path, methods=served, handler=handler)
+            )
             return handler
 
         return decorator
 
 
-class _RouteCountingServer:
-    """无私有路由表的替身：custom_route 调用即计数，供注册守卫行为断言。"""
-
-    def __init__(self) -> None:
-        self.custom_route_calls: list[str] = []
-
-    def custom_route(self, path: str, methods: Any = None, include_in_schema: bool = True) -> Any:
-        self.custom_route_calls.append(path)
-
-        def decorator(handler: Any) -> Any:
-            return handler
-
-        return decorator
+async def _host_handler(request: Request) -> Response:
+    del request
+    return PlainTextResponse("host-handler")
 
 
 def test_register_web_routes_registers_expected_paths(clean_web_routes: None) -> None:
@@ -82,7 +83,7 @@ def test_register_web_routes_is_idempotent(clean_web_routes: None) -> None:
 def test_register_web_routes_reregisters_for_recreated_server(
     clean_web_routes: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """宿主重造 MCPServer 实例后守卫按实例身份区分，新实例的注册不被误跳过。"""
+    """宿主重造 MCPServer 实例后新实例照常注册，上一实例的登记不使新实例被跳过。"""
     import seedream_mcp.server.runtime as runtime_module
     from seedream_mcp.webapp import register_web_routes
 
@@ -96,10 +97,10 @@ def test_register_web_routes_reregisters_for_recreated_server(
     assert registered == EXPECTED_WEB_PATHS
 
 
-def test_register_web_routes_guard_hit_rechecks_route_table(
+def test_register_web_routes_reregisters_after_route_table_cleared(
     clean_web_routes: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """守卫命中仍复查路径交集：路由表被外部清空后重复调用补注册缺失项。"""
+    """路由表被外部清空后重复调用补注册全部路由：判重读活体表，不依赖实例登记。"""
     import seedream_mcp.server.runtime as runtime_module
     from seedream_mcp.webapp import register_web_routes
 
@@ -121,7 +122,7 @@ def test_register_web_routes_guard_falls_back_to_identity_without_route_table(
     import seedream_mcp.server.runtime as runtime_module
     from seedream_mcp.webapp import register_web_routes
 
-    fresh = _RouteCountingServer()
+    fresh = RouteCountingServer()
     monkeypatch.setattr(runtime_module, "mcp", fresh)
 
     register_web_routes()
@@ -130,6 +131,56 @@ def test_register_web_routes_guard_falls_back_to_identity_without_route_table(
 
     assert first_count == len(EXPECTED_WEB_PATHS)
     assert len(fresh.custom_route_calls) == first_count
+
+
+async def test_register_web_routes_keeps_console_route_beside_host_method(
+    tmp_path: Path, clean_web_routes: None, reset_http_app_state: None
+) -> None:
+    """宿主先在同路径注册了 GET 时，控制台的 POST 路由仍在且两条都被服务。
+
+    Starlette 对路径命中而方法不在集合内的路由回 PARTIAL 并继续向后匹配，
+    两组方法可以并列服务，仅按路径判重会吞掉控制台路由。
+    """
+    from seedream_mcp.server.runtime import mcp
+
+    write_workspace_config(tmp_path)
+    mcp.custom_route(WEB_API_BROWSE, methods=["GET"], include_in_schema=False)(_host_handler)
+    app = build_web_app()
+
+    served = [
+        route.methods for route in mcp._custom_starlette_routes if route.path == WEB_API_BROWSE
+    ]
+    assert served == [{"GET", "HEAD"}, {"POST"}]
+    async with web_asgi_client(app) as client:
+        host_response = await client.get(WEB_API_BROWSE)
+        console_response = await client.post(WEB_API_BROWSE, json={"show_details": True})
+
+    assert host_response.status_code == 200
+    assert host_response.text == "host-handler"
+    assert console_response.status_code == 200
+    assert "count" in console_response.json()
+
+
+def test_register_web_routes_skips_route_already_registered_with_same_method(
+    clean_web_routes: None,
+) -> None:
+    """宿主已在同路径注册了相同方法时仅跳过该条并告警，告警附路径与方法。"""
+    from seedream_mcp.server.runtime import mcp
+    from seedream_mcp.webapp import register_web_routes
+
+    mcp.custom_route(WEB_API_BROWSE, methods=["POST"], include_in_schema=False)(_host_handler)
+    records: list[dict[str, Any]] = []
+    with capture_loguru_records(records, level="WARNING"):
+        register_web_routes()
+
+    routes_at_path = [
+        route for route in mcp._custom_starlette_routes if route.path == WEB_API_BROWSE
+    ]
+    assert [route.endpoint for route in routes_at_path] == [_host_handler]
+    assert {route.path for route in mcp._custom_starlette_routes} == EXPECTED_WEB_PATHS
+    assert [record["message"] for record in records] == [
+        "Web 路由 /web/api/browse POST 已注册，跳过重复注册"
+    ]
 
 
 async def test_web_endpoints_absent_when_not_registered(

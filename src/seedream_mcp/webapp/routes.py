@@ -96,21 +96,14 @@ class _GuardedStaticFiles(StaticFiles):
 
 
 def register_web_routes() -> None:
-    """向调用方 MCPServer 注册全部 Web 路由，按实例身份守卫并复查路径交集保持幂等。"""
-    from ..server.runtime import mcp
+    """向调用方 MCPServer 注册全部 Web 路由，按路径与方法判重保持幂等。"""
+    from ..server.runtime import custom_route_registered, locate_custom_routes, mcp
     from . import files, gallery, generate, meta
 
-    # 路径交集复查依赖 SDK 私有路由表，getattr 探测缺失时告警并回退纯身份守卫；
-    # 注册本身经 custom_route 公开 API 完成，不受探测结果影响。
-    custom_routes = getattr(mcp, "_custom_starlette_routes", None)
-    if custom_routes is None:
-        logger.error(
-            "SDK 私有路由表 mcp._custom_starlette_routes 缺失，跳过路径交集复查，"
-            "请适配新版 MCP SDK"
-        )
-        existing_paths: set[str | None] = set()
-    else:
-        existing_paths = {getattr(route, "path", None) for route in custom_routes}
+    existing = locate_custom_routes(mcp)
+    # 私有表缺失时退回实例身份守卫。
+    if existing is None and mcp in _registered_servers:
+        return
     routes: list[tuple[str, list[str], Any]] = [
         (WEB_ROOT_PATH, ["GET"], meta.web_root_redirect),
         (WEB_INDEX_PATH, ["GET"], meta.web_index),
@@ -128,18 +121,17 @@ def register_web_routes() -> None:
         (WEB_API_THUMBNAIL, ["GET"], files.web_thumbnail),
         (WEB_API_IMAGE, ["GET"], files.web_image),
     ]
-    # 表可得时以循环内的逐路径跳过为唯一幂等机制，路由表被清空或截断自动
-    # 补注册缺失项。
-    if custom_routes is None:
-        if mcp in _registered_servers:
-            return
+    registered = 0
     for path, methods, handler in routes:
-        if path in existing_paths:
-            logger.warning("Web 路由 {} 已注册，跳过重复注册", path)
+        if custom_route_registered(existing, path, methods):
+            logger.warning("Web 路由 {} {} 已注册，跳过重复注册", path, "/".join(methods))
             continue
         mcp.custom_route(path, methods=methods, include_in_schema=False)(handler)
+        registered += 1
     _registered_servers.add(mcp)
-    logger.info("Web 操作台路由已注册，共 {} 条", len(routes))
+    logger.info(
+        "Web 操作台路由注册完成，新注册 {} 条，已存在 {} 条", registered, len(routes) - registered
+    )
 
 
 def mount_web_static(app: Any) -> None:
