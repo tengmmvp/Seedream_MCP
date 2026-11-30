@@ -2,15 +2,16 @@
 
 consume 经消费者专属 future 等待共享 task（测试内命名为 leader）完成回调的
 转发：共享 task 以取消态终结而消费者未被取消时收 InflightTaskCancelledError，
-不以取消态终结；消费者自身的取消原样传播并触发 on_cancel；两类取消同时到达
-以消费者自身取消为准；leader 异常以独立副本投递各消费者，副本携带原始
-traceback 且重抛只前置自身帧，复制不支持的类型回退共享对象；失败送达即置位
-observed，Exception 与 BaseException 族均不误发孤儿日志；
+不以取消态终结。消费者自身的取消原样传播并触发 on_cancel。
+两类取消同时到达以消费者自身取消为准。leader 异常以独立副本投递各消费者，
+副本携带原始 traceback 且重抛只前置自身帧，复制不支持的类型回退共享对象。
+失败送达即置位 observed，Exception 与 BaseException 族均不误发孤儿日志。
 外部注入的 BaseException 与转发异常身份不符
 （含转发写入后、消费者恢复前的窗口期），
 不置 observed，孤儿日志保留。
 
-spawn_detached_task 的特征化用例锁定 context 关键字经 task factory 传入的约定，
+spawn_detached_task 的特征化用例锁定创建不向 task factory 传 context 关键字、
+task 上下文已清除调用关联 ID 的约定，
 以及创建失败（含 BaseException）时协程由 spawn_detached_task 关闭、异常原样上抛。
 """
 
@@ -375,46 +376,78 @@ async def test_non_copyable_leader_failure_falls_back_to_shared_object() -> None
     assert all(isinstance(outcome, _NonCopyableError) for outcome in outcomes)
 
 
-async def test_spawn_detached_task_hands_cleared_context_to_task_factory() -> None:
-    """接受 context 关键字的 task factory 收到脱钩上下文：call_id 已清除，其余 ContextVar 继承。
+def _spawn_call_id_probe_under_factory(
+    factory: Callable[[asyncio.AbstractEventLoop, Coroutine[Any, Any, Any]], asyncio.Task[Any]],
+) -> asyncio.Task[str]:
+    """安装给定 task factory，在调用关联作用域内创建记录调用关联 ID 的脱钩 task，返回前恢复原工厂。"""
 
-    asyncio.create_task 经 context= 把上下文交给事件循环的 task factory。
-    本用例锁定该传递形态，供 Python 升级时复测。
-    """
-    factory_contexts: list[Context | None] = []
+    async def _probe() -> str:
+        return current_call_id()
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(factory)
+    try:
+        with call_id_scope():
+            return spawn_detached_task(_probe())
+    finally:
+        loop.set_task_factory(previous_factory)
+
+
+async def test_spawn_detached_task_creates_task_with_cleared_context_via_factory() -> None:
+    """经 task factory 创建的 task 上下文已清除调用关联 ID 且不向工厂传 context 关键字，其余 ContextVar 继承。"""
+    factory_kwargs: list[dict[str, Any]] = []
+
+    def _factory(
+        loop: asyncio.AbstractEventLoop,
+        coro: Coroutine[Any, Any, _FactoryResultT],
+        **kwargs: Any,
+    ) -> asyncio.Task[_FactoryResultT]:
+        factory_kwargs.append(kwargs)
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    request_marker: ContextVar[str] = ContextVar("request_marker", default="unset")
+    marker_token = request_marker.set("inherited")
+    try:
+        task = _spawn_call_id_probe_under_factory(_factory)
+        task_context = task.get_context()
+        assert task_context.run(current_call_id) == CALL_ID_PLACEHOLDER
+        assert task_context.run(request_marker.get) == "inherited"
+        assert await task == CALL_ID_PLACEHOLDER
+    finally:
+        request_marker.reset(marker_token)
+
+    assert len(factory_kwargs) == 1
+    assert "context" not in factory_kwargs[0]
+
+
+async def test_spawn_detached_task_accepts_two_argument_factory() -> None:
+    """两参 task factory 下 spawn_detached_task 正常创建且调用关联 ID 已清除。"""
+
+    def _factory(
+        loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, _FactoryResultT]
+    ) -> asyncio.Task[_FactoryResultT]:
+        return asyncio.Task(coro, loop=loop)
+
+    task = _spawn_call_id_probe_under_factory(_factory)
+    assert task.get_context().run(current_call_id) == CALL_ID_PLACEHOLDER
+    assert await task == CALL_ID_PLACEHOLDER
+
+
+async def test_spawn_detached_task_stays_detached_when_factory_drops_context() -> None:
+    """task factory 丢弃 context 参数时 task 仍不持创建者调用关联 ID。"""
 
     def _factory(
         loop: asyncio.AbstractEventLoop,
         coro: Coroutine[Any, Any, _FactoryResultT],
         *,
-        name: str | None = None,
         context: Context | None = None,
     ) -> asyncio.Task[_FactoryResultT]:
-        factory_contexts.append(context)
-        return asyncio.Task(coro, loop=loop, name=name, context=context)
+        return asyncio.Task(coro, loop=loop)
 
-    request_marker: ContextVar[str] = ContextVar("request_marker", default="unset")
-
-    async def _probe() -> tuple[str, str]:
-        return current_call_id(), request_marker.get()
-
-    loop = asyncio.get_running_loop()
-    previous_factory = loop.get_task_factory()
-    loop.set_task_factory(_factory)
-    marker_token = request_marker.set("inherited")
-    try:
-        with call_id_scope():
-            task = spawn_detached_task(_probe())
-            assert await task == (CALL_ID_PLACEHOLDER, "inherited")
-    finally:
-        request_marker.reset(marker_token)
-        loop.set_task_factory(previous_factory)
-
-    assert len(factory_contexts) == 1
-    received = factory_contexts[0]
-    assert received is not None
-    assert received.run(current_call_id) == CALL_ID_PLACEHOLDER
-    assert received.run(request_marker.get) == "inherited"
+    task = _spawn_call_id_probe_under_factory(_factory)
+    assert task.get_context().run(current_call_id) == CALL_ID_PLACEHOLDER
+    assert await task == CALL_ID_PLACEHOLDER
 
 
 async def _assert_spawn_failure_closes_coroutine(
@@ -445,17 +478,6 @@ async def _assert_spawn_failure_closes_coroutine(
         del coro
         gc.collect()
     assert not [entry for entry in caught if "was never awaited" in str(entry.message)]
-
-
-async def test_spawn_detached_task_raises_type_error_for_factory_without_context_keyword() -> None:
-    """不接受 context 关键字的 task factory 使 spawn_detached_task 抛 TypeError。"""
-
-    def _legacy_factory(
-        loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, _FactoryResultT]
-    ) -> asyncio.Task[_FactoryResultT]:
-        return asyncio.Task(coro, loop=loop)
-
-    await _assert_spawn_failure_closes_coroutine(TypeError, _legacy_factory)
 
 
 async def test_spawn_detached_task_closes_coroutine_when_factory_raises_base_exception() -> None:

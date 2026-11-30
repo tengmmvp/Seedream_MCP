@@ -437,9 +437,9 @@ async def test_register_if_absent_leader_detaches_creator_call_id() -> None:
 
 
 async def test_register_if_absent_spawn_failure_leaves_no_state_behind() -> None:
-    """不接受 context 关键字的 task factory 使 register_if_absent 投递失败后不残留任何状态。
+    """task factory 抛 TypeError 时 register_if_absent 投递失败后不残留任何状态。
 
-    抛 TypeError、工厂产出的协程已关闭、键未登记。恢复 task factory 后同键可正常创建 leader。
+    投递的协程已关闭、键未登记。恢复 task factory 后同键可正常创建 leader。
     """
     produced: list[Coroutine[Any, Any, str]] = []
 
@@ -451,15 +451,17 @@ async def test_register_if_absent_spawn_failure_leaves_no_state_behind() -> None
         produced.append(coro)
         return coro
 
-    def _legacy_factory(
-        loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, Any]
+    def _rejecting_factory(
+        loop: asyncio.AbstractEventLoop,
+        coro: Coroutine[Any, Any, Any],
+        **kwargs: Any,
     ) -> asyncio.Task[Any]:
-        return asyncio.Task(coro, loop=loop)
+        raise TypeError("task factory 拒绝创建")
 
     registry: LoopKeyedInflight[str, str] = LoopKeyedInflight()
     loop = asyncio.get_running_loop()
     previous_factory = loop.get_task_factory()
-    loop.set_task_factory(_legacy_factory)
+    loop.set_task_factory(_rejecting_factory)
     try:
         with pytest.raises(TypeError):
             registry.register_if_absent("blocked", _producing_factory)

@@ -84,11 +84,11 @@ def spawn_detached_task(
     task 在清除调用关联 ID 的上下文副本中运行，其余请求级 ContextVar 照常继承。
     task 可服务多个调用方、可存活到创建者结束之后。
     等待结果的调用方日志仍持各自的 ID。
-    事件循环的 task factory 须接受 context 关键字，不接受者使创建抛 TypeError。
     创建失败时关闭协程后上抛，不留悬空协程。
     """
     try:
-        return asyncio.create_task(coro, context=cleared_call_id_context())
+        # 在已清上下文内创建而不传 context 关键字：不依赖 task factory 的形参。
+        return cleared_call_id_context().run(asyncio.create_task, coro)
     except BaseException:
         coro.close()
         raise

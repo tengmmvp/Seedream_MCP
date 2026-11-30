@@ -615,7 +615,7 @@ async def test_maybe_cleanup_spawn_failure_leaves_gate_due(
     """清理任务投递失败不抛、不推进清理门：门保持到期、无在途清理任务，下次保存重试。
 
     清理是旁路，投递失败不得把已落盘的保存结果报成保存失败，只记带堆栈的 warning。
-    两参 task factory 不接受 context 关键字使投递抛 TypeError。
+    task factory 抛 TypeError 使投递失败。
     """
     from seedream_mcp.utils.io import save as auto_save_module
 
@@ -626,10 +626,12 @@ async def test_maybe_cleanup_spawn_failure_leaves_gate_due(
         cleanup_calls.append(days)
         return {"deleted_files": 0, "deleted_size": 0, "errors": []}
 
-    def _legacy_factory(
-        loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, Any]
+    def _rejecting_factory(
+        loop: asyncio.AbstractEventLoop,
+        coro: Coroutine[Any, Any, Any],
+        **kwargs: Any,
     ) -> asyncio.Task[Any]:
-        return asyncio.Task(coro, loop=loop)
+        raise TypeError("task factory 拒绝创建")
 
     manager = AutoSaveManager(base_dir=tmp_path, cleanup_base_dir=tmp_path, cleanup_days=30)
     try:
@@ -639,7 +641,7 @@ async def test_maybe_cleanup_spawn_failure_leaves_gate_due(
 
         loop = asyncio.get_running_loop()
         previous_factory = loop.get_task_factory()
-        loop.set_task_factory(_legacy_factory)
+        loop.set_task_factory(_rejecting_factory)
         log_records: list[dict[str, Any]] = []
         try:
             with capture_loguru_records(log_records, level="WARNING"):
