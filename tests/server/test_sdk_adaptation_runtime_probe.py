@@ -1,7 +1,7 @@
 """SDK 适配函数的运行期私有路径探测测试。
 
 覆盖 _tighten_flat_tool_schemas 与 _skip_json_pre_parse_for_optional_str。
-私有路径缺失时函数记录一条错误并整体不落地，不抛异常不阻断启动。
+私有路径缺失时函数记一条 ERROR 并整体不落地，不抛异常，不阻断启动。
 探测只在 SDK 升级改动私有面时触发，正常路径由 test_server_lifespan 的私有面守护覆盖。
 """
 
@@ -105,7 +105,7 @@ def test_tighten_skips_when_tool_fn_metadata_missing(
 def test_tighten_skips_when_fn_metadata_arg_model_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fn_metadata 存在但 arg_model 为 None 时同样整体不落地，不改写任何工具。"""
+    """fn_metadata 存在但 arg_model 为 None 时整体不落地，不改写任何工具。"""
     capture = RecordingLogger()
     tool = _FakeTool(fn_metadata=SimpleNamespace(arg_model=None))
     _install_fake_mcp(monkeypatch, capture, _FakeToolManager([tool]))
@@ -139,7 +139,7 @@ def test_tighten_aborts_whole_registry_when_later_tool_lacks_arg_model(
 
 
 def _healthy_metadata_tool() -> _FakeTool:
-    """携带真实 FuncMetadata 的健康工具替身，探测通过时会被置换。"""
+    """携带真实 FuncMetadata 的健康工具替身，探测通过时元数据会被置换。"""
     return _FakeTool(fn_metadata=FuncMetadata(arg_model=_SampleArgModel))
 
 

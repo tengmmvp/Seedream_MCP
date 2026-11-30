@@ -236,8 +236,8 @@ def _compose_group_titles() -> list[str]:
 def test_compose_group_titles_match_example_groups() -> None:
     """compose 组间注释与 .env.example 组标题逐一对应（顺序与文本一致）。
 
-    compose 的 environment 只保留组间导航注释，逐键语义以 .env.example 为
-    单一来源；组名漂移（新增组、改名、错序）会使两侧对照断裂，在此失败。
+    compose 的 environment 只保留组间导航注释，逐键语义以 .env.example 为单一来源。
+    组名漂移（新增组、改名、错序）会使两侧对照断裂，在此失败。
     两侧提取均为空时相等比较空转通过，先逐侧确认非空且首末两组锚点在场。
     """
     compose_titles = _compose_group_titles()

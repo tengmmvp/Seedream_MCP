@@ -5,9 +5,9 @@ tools/call 平铺参数反序列化与 CallToolResult 返回，
 SDK 内层 DNS rebinding 防护按绑定地址重配，
 以及真端口 uvicorn 生产启动器冒烟与逃逸异常单条记录。
 
-httpx.ASGITransport 不驱动 ASGI lifespan，触达 MCP 应用的用例以共享
-_asgi_fakes._LifespanManager 显式运行 session_manager 生命周期。401/413 由中间件
-在应用前短路，不依赖 lifespan。
+httpx.ASGITransport 不驱动 ASGI lifespan，
+触达 MCP 应用的用例以共享 _asgi_fakes._LifespanManager 显式运行 session_manager 生命周期。
+401/413 由中间件在应用前短路，不依赖 lifespan。
 """
 
 import asyncio
@@ -489,8 +489,8 @@ class _RunningServer:
 async def _start_production_server(monkeypatch: pytest.MonkeyPatch) -> _RunningServer:
     """后台线程经 run_streamable_http 启动生产栈并等待端口可连接。
 
-    uvicorn.Server 替换为捕获子类以回收 should_exit 句柄。端口被抢等监听未就绪时
-    收尾线程并换端口重试一次。
+    uvicorn.Server 替换为捕获子类以回收 should_exit 句柄。
+    端口被抢等监听未就绪时收尾线程并换端口重试一次。
     """
     created_servers: list[uvicorn.Server] = []
 

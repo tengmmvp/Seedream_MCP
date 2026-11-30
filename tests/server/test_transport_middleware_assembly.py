@@ -776,7 +776,7 @@ async def test_error_boundary_reraises_original_when_500_send_fails() -> None:
 
     assert exc_info.value is failure
     assert failure.__context__ is None
-    # 上抛的异常已登记，外层据同一性不重复记录。
+    # 上抛的异常已登记，最外层据同一性不重复记录。
     assert transport_module._ESCAPED_EXCEPTION.get() is failure
     assert [message["type"] for message in attempts] == ["http.response.start"]
     assert attempts[0]["status"] == 500

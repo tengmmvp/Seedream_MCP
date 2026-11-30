@@ -2,9 +2,8 @@
 
 持有 MCPServer 实例 mcp 与其生命周期所需的共享资源管理：服务器元数据常量、
 app_lifespan 引用计数单例、活动与退役资源状态、同步与异步清理入口。
-_registration 导入 mcp 完成工具、资源与 prompt 注册，包门面 __init__ 再导出
-本模块符号；transport 模块直接从本模块导入 mcp 与清理函数，避免经包门面
-形成反向依赖。
+_registration 导入 mcp 完成工具、资源与 prompt 注册，包门面 __init__ 再导出本模块符号。
+transport 模块直接从本模块导入 mcp 与清理函数，避免经包门面形成反向依赖。
 
 SDK 私有路由表助手是 Web 路由注册与端点发现路由共用的幂等复查面。
 """

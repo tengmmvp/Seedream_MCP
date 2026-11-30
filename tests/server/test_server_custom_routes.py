@@ -1,8 +1,8 @@
 """SDK 私有路由表助手的单元测试与单一来源守护。
 
-locate_custom_routes 与 custom_route_registered 是 Web 路由注册和端点发现路由
-共用的幂等复查面。Starlette 为同路径不同方法的两条路由各自服务，判重因此
-同时看路径与方法，仅按路径判重会吞掉宿主先注册了其他方法的控制台路由。
+locate_custom_routes 与 custom_route_registered 是 Web 路由注册与端点发现路由共用的幂等复查面。
+Starlette 为同路径不同方法的两条路由各自服务，判重因此同时看路径与方法，
+仅按路径判重会吞掉宿主先注册了其他方法的操作台路由。
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ def test_custom_route_registered_reads_starlette_route_methods_face() -> None:
 def test_custom_route_registered_method_coverage(
     route: Any, wanted: list[str], expected: bool
 ) -> None:
-    """同路径路由按方法覆盖判定：假值方法面覆盖任意方法，否则候选方法集须为其子集。"""
+    """同路径路由按方法覆盖判定：methods 为假值时覆盖任意方法，否则候选方法集须为其子集。"""
     assert custom_route_registered([route], "/x", wanted) is expected
 
 

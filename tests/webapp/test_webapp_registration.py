@@ -29,7 +29,7 @@ from seedream_mcp.webapp.constants import WEB_API_BROWSE
 
 
 class _FakeServer:
-    """镜像 custom_route 与 _custom_starlette_routes 最小面的 MCPServer 替身，方法面同 Route。"""
+    """镜像 custom_route 与 _custom_starlette_routes 最小面的 MCPServer 替身，methods 归一化同 Route。"""
 
     def __init__(self) -> None:
         self._custom_starlette_routes: list[Any] = []
@@ -136,10 +136,10 @@ def test_register_web_routes_guard_falls_back_to_identity_without_route_table(
 async def test_register_web_routes_keeps_console_route_beside_host_method(
     tmp_path: Path, clean_web_routes: None, reset_http_app_state: None
 ) -> None:
-    """宿主先在同路径注册了 GET 时，控制台的 POST 路由仍在且两条都被服务。
+    """宿主已在同路径注册了 GET 时，操作台的 POST 路由仍注册且两条各自服务。
 
     Starlette 对路径命中而方法不在集合内的路由回 PARTIAL 并继续向后匹配，
-    两组方法可以并列服务，仅按路径判重会吞掉控制台路由。
+    两组方法可以并列服务，仅按路径判重会吞掉操作台路由。
     """
     from seedream_mcp.server.runtime import mcp
 

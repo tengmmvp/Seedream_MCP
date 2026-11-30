@@ -625,8 +625,8 @@ def _setup_uv_pin_drifts(
 ) -> list[str]:
     """逐工作流返回 setup-uv 钉版相对 pinned 的偏离描述，空列表即全部同钉。
 
-    须钉版的工作流不在输入中或无 setup-uv 步骤即偏离。
-    其余工作流只校验已有步骤，每步须恰钉 pinned 一处。
+    须钉版的工作流不在输入中或无 setup-uv 步骤即偏离，其余工作流不要求有该步骤。
+    全部工作流的已有步骤每步须恰钉 pinned 一处。
     """
     drifts: list[str] = []
     for name in sorted(set(step_pins_by_workflow) | set(_SETUP_UV_PINNED_WORKFLOWS)):

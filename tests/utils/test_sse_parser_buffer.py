@@ -991,7 +991,7 @@ async def test_parse_sse_response_trailing_event_counts_toward_retained_bytes_li
     assert str(len(retained) * 2) in exc_info.value.message
 
 
-# 接收总量安全阀用例的缩比参数：保留字节上限 32KiB 加忽略事件额度 64KiB 构成 96KiB 安全阀，
+# 接收总量安全阀用例的缩比参数：保留字节上限 32KiB 加忽略事件额度 64KiB 构成 96KiB 安全阀。
 # 渐进帧单帧 16KiB 出头，5 帧未超过安全阀、6 帧超过安全阀。
 _WIRE_FRAME = _partial_image_event(16 * 1024)
 _WIRE_RETAINED_BYTES_LIMIT = 32 * 1024
@@ -1021,7 +1021,7 @@ class _ClosableCountingResponse(_FakeSSEResponse):
 async def _parse_sse_under_wire_valve(
     response: httpx.Response, log: Logger | None = None
 ) -> dict[str, Any]:
-    """以缩比的保留字节上限解析响应，单事件阈值放宽使渐进帧不受单事件截断干扰。"""
+    """以缩比的保留字节上限解析响应。"""
     return await parse_sse_response(
         response,
         model_id="m",
@@ -1060,7 +1060,7 @@ async def test_parse_sse_response_terminates_on_wire_bytes_limit(
 async def test_parse_sse_response_wire_bytes_limit_keeps_collected_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """已有产出后接收总量超过安全阀时保留已收条目，以截断计数标记 partial 且不抛错。
+    """已有产出后接收总量超过安全阀时保留已收条目，以截断计数标记 partial 且不抛异常。
 
     与条目上限同口径：关闭响应后残留段不再解析，
     超过安全阀的块，其尾部未终结的产出事件与其后的 completed 均不入结果。
@@ -1114,7 +1114,7 @@ async def test_parse_sse_response_wire_bytes_limit_not_triggered_after_completed
 ) -> None:
     """completed 已到后接收总量超过安全阀不终止读取，完整结果保留。
 
-    completed 落在超过安全阀的分块内同样不终止读取：安全阀检查在抽干分块内全部完整事件之后。
+    completed 落在超过安全阀的块内同样不终止读取：安全阀检查在抽干块内全部完整事件之后。
     """
     monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
     response = _ClosableCountingResponse(chunks)
@@ -1135,7 +1135,7 @@ async def test_parse_sse_response_wire_bytes_limit_not_triggered_under_limit(
     """接收总量未超过安全阀的流完整消费，不关闭响应、不计数截断。"""
     monkeypatch.setattr(sse_parser_module, "_SSE_IGNORED_BYTES_ALLOWANCE", _WIRE_ALLOWANCE)
     wire_bytes_limit = _WIRE_RETAINED_BYTES_LIMIT + _WIRE_ALLOWANCE
-    # 5 帧是安全阀容纳的最大整帧数，连同保留事件仍未超过安全阀。
+    # 5 帧连同保留事件仍未超过安全阀。
     assert wire_bytes_limit // len(_WIRE_FRAME) == 5
     chunks = [_SUCCEEDED_EVENT, _WIRE_FRAME * 5, _WIRE_COMPLETED_EVENT]
     response = _ClosableCountingResponse(chunks)

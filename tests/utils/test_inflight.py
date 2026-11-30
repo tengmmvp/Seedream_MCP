@@ -1,17 +1,15 @@
 """InflightEntry 取消来源判别守护测试。
 
-consume 经消费者专属 future 等待共享 task（测试内命名为 leader）完成回调的
-转发：共享 task 以取消态终结而消费者未被取消时收 InflightTaskCancelledError，
+consume 经消费者专属 future 等待共享 task（测试内命名为 leader）完成回调的转发：
+共享 task 以取消态终结而消费者未被取消时收 InflightTaskCancelledError，
 不以取消态终结。消费者自身的取消原样传播并触发 on_cancel。
 两类取消同时到达以消费者自身取消为准。leader 异常以独立副本投递各消费者，
 副本携带原始 traceback 且重抛只前置自身帧，复制不支持的类型回退共享对象。
 失败送达即置位 observed，Exception 与 BaseException 族均不误发孤儿日志。
-外部注入的 BaseException 与转发异常身份不符
-（含转发写入后、消费者恢复前的窗口期），
+外部注入的 BaseException 与转发异常身份不符（含转发写入后、消费者恢复前的窗口期），
 不置 observed，孤儿日志保留。
 
-spawn_detached_task 的特征化用例锁定创建不向 task factory 传 context 关键字、
-task 上下文已清除调用关联 ID 的约定，
+spawn_detached_task 的特征化用例锁定创建不向 task factory 传 context 关键字、task 上下文已清除调用关联 ID 的约定，
 以及创建失败（含 BaseException）时协程由 spawn_detached_task 关闭、异常原样上抛。
 """
 
@@ -379,7 +377,7 @@ async def test_non_copyable_leader_failure_falls_back_to_shared_object() -> None
 def _spawn_call_id_probe_under_factory(
     factory: Callable[[asyncio.AbstractEventLoop, Coroutine[Any, Any, Any]], asyncio.Task[Any]],
 ) -> asyncio.Task[str]:
-    """安装给定 task factory，在调用关联作用域内创建记录调用关联 ID 的脱钩 task，返回前恢复原工厂。"""
+    """安装给定 task factory，在调用关联作用域内创建记录调用关联 ID 的脱钩 task，返回前恢复原 task factory。"""
 
     async def _probe() -> str:
         return current_call_id()
@@ -395,7 +393,7 @@ def _spawn_call_id_probe_under_factory(
 
 
 async def test_spawn_detached_task_creates_task_with_cleared_context_via_factory() -> None:
-    """经 task factory 创建的 task 上下文已清除调用关联 ID 且不向工厂传 context 关键字，其余 ContextVar 继承。"""
+    """经 task factory 创建的 task 上下文已清除调用关联 ID 且不向 task factory 传 context 关键字，其余 ContextVar 继承。"""
     factory_kwargs: list[dict[str, Any]] = []
 
     def _factory(
@@ -435,7 +433,7 @@ async def test_spawn_detached_task_accepts_two_argument_factory() -> None:
 
 
 async def test_spawn_detached_task_stays_detached_when_factory_drops_context() -> None:
-    """task factory 丢弃 context 参数时 task 仍不持创建者调用关联 ID。"""
+    """task factory 忽略 context 参数时 task 仍不持创建者调用关联 ID。"""
 
     def _factory(
         loop: asyncio.AbstractEventLoop,

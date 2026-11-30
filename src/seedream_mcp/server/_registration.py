@@ -1,27 +1,26 @@
 """Seedream MCP 服务器注册主体。
 
-注册文生图、图文生图、多图融合、组图输出、图层拆分、图片浏览、模型信息查询
-七种 MCP 工具，风格预设 Prompt 与工作区、服务器信息、模型信息、Agent Skills
-资源。MCPServer 实例与共享资源生命周期由 runtime 模块持有，skill 常量与读取
-函数位于 skills 模块，门面再导出见包 __init__。
+注册文生图、图文生图、多图融合、组图输出、图层拆分、图片浏览、模型信息查询七种 MCP 工具，
+风格预设 Prompt 与工作区、服务器信息、模型信息、Agent Skills 资源。
+MCPServer 实例与共享资源生命周期由 runtime 模块持有，skill 常量与读取函数位于 skills 模块，
+门面再导出见包 __init__。
 
-outputSchema 声明契约：七个工具函数的返回类型注解为
-``Annotated[CallToolResult, ...StructuredOutput]``，SDK 据注解元数据生成
-outputSchema 并校验 structuredContent，运行时返回的 CallToolResult 原样透传，
+outputSchema 声明契约：七个工具函数的返回类型注解为 ``Annotated[CallToolResult, ...StructuredOutput]``，
+SDK 据注解元数据生成 outputSchema 并校验 structuredContent，运行时返回的 CallToolResult 原样透传，
 两侧由 test_output_schema 与 test_output_schema_consistency 守护不漂移。
 
 inputSchema 平铺契约：六个带参工具以逐字段平铺参数声明而非单一 params 嵌套模型，
-FuncMetadata 不支持单参数 BaseModel 自动展开，嵌套声明会把 inputSchema 收敛为
-一个对象字段。平铺字段的名称、类型、默认值、约束与描述镜像 tools.schemas
-的输入模型，描述与约束字面量经该模块的共享常量引用。
+FuncMetadata 不支持单参数 BaseModel 自动展开，嵌套声明会把 inputSchema 收敛为一个对象字段。
+平铺字段的名称、类型、默认值、约束与描述镜像 tools.schemas 的输入模型，
+描述与约束字面量经该模块的共享常量引用。
 非空语义经签名层 ``_NON_BLANK_PATTERN`` 等价镜像，纯空白输入在协议层即被拒绝。
 浏览 directory 缺省与空串均指图片目录根，不镜像非空 pattern。
 工具体以 locals() 推导参数字典，排除集为签名中不属于输入模型的参数名，
 签名是参数字典的单一来源。
-_run_tool_pipeline 过滤 None 字段组装输入模型并委托既有 run_* 处理器，未知键立即
-抛 TypeError，守护排除集配置错误。两侧等价性由 test_tool_parameter_order 断言
-锁定。inputSchema 的 additionalProperties 收紧覆盖含无参 get_model_info 在内的
-全部注册工具，防未知参数被静默忽略。
+_run_tool_pipeline 过滤 None 字段组装输入模型并委托既有 run_* 处理器，未知键立即抛 TypeError，
+守护排除集配置错误。两侧等价性由 test_tool_parameter_order 断言锁定。
+inputSchema 的 additionalProperties 收紧覆盖含无参 get_model_info 在内的全部注册工具，
+防未知参数被静默忽略。
 
 可选字符串字段 JSON 预解析跳过契约：这些字段（str | None）不经 SDK 预解析，
 JSON 形态与 "null" 字面量原文进入输入模型，与 Web 入口一致。
@@ -831,7 +830,7 @@ def _skip_json_pre_parse_for_optional_str() -> None:
     """把全部注册工具的参数元数据置换为跳过可选字符串字段 JSON 预解析的子类。
 
     SDK pre_parse_json 仅对恰为 str 的注解跳过预解析，
-    str | None 字段的 JSON 形态字符串因此被解码：对象与数组校验失败，字面量 "null" 静默变成 None。
+    str | None 字段的 JSON 对象与数组字符串因此被解码后校验失败，字面量 "null" 静默变成 None。
     上游 MCP python-sdk 修复 PR #3056 合并升级后删除。
     """
     tool_manager = getattr(mcp, "_tool_manager", None)

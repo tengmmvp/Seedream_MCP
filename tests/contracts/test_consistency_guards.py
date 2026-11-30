@@ -610,7 +610,7 @@ def _own_scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
 
 
 def _handler_reraises(handler: ast.ExceptHandler) -> bool:
-    """处理器体内是否重新上抛；嵌套函数与 lambda 作用域内的 raise 不外抛，不计。"""
+    """判定处理器自身语句是否重新上抛。"""
     return any(isinstance(node, ast.Raise) for node in _own_scope_nodes(handler.body))
 
 

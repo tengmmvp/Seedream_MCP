@@ -997,7 +997,7 @@ async def test_register_well_known_mcp_route_registers_beside_host_method(
 def test_register_well_known_mcp_route_registers_without_route_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """私有表缺失时每次调用都告警并照常注册，transport 侧不加身份守卫。"""
+    """私有路由表缺失时每次调用都告警并照常注册，transport 侧不加身份守卫。"""
     import seedream_mcp.server.runtime as runtime_module
 
     fake = RouteCountingServer()
@@ -1186,7 +1186,7 @@ async def test_call_id_scope_skips_logging_when_boundary_already_logged() -> Non
 
 
 def _collect_uvicorn_error(monkeypatch: pytest.MonkeyPatch) -> list[logging.LogRecord]:
-    """uvicorn.error 的记录只进收集器并返回，同时装配重复记录过滤器。换下容器使两者不跨用例泄漏。"""
+    """uvicorn.error 的记录只进收集器并返回，同时装配重复记录过滤器。filters 与 handlers 换为用例私有列表，不跨用例泄漏。"""
     collected: list[logging.LogRecord] = []
 
     class _Collector(logging.Handler):
@@ -1260,7 +1260,7 @@ async def test_cancellation_during_boundary_500_send_logs_original_once(
             app, {"type": "http", "headers": []}
         )
 
-    # 登记的是 uvicorn 将携带的取消异常本身，过滤器据同一性丢弃其重复记录。
+    # 登记的是 uvicorn 携带的取消异常本身，过滤器据同一性丢弃 uvicorn 的记录。
     assert registered is cancelled
     assert collected == []
     (error,) = [record for record in records if record["level"].name == "ERROR"]
@@ -1405,7 +1405,7 @@ async def test_uvicorn_duplicate_filter_drops_only_logged_exception(
 def test_install_uvicorn_duplicate_filter_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """重复安装不叠加：uvicorn.error 上本模块的过滤器恰一个。"""
+    """重复安装不叠加：uvicorn.error 上本项目安装的过滤器恰一个。"""
     uvicorn_error = logging.getLogger("uvicorn.error")
     monkeypatch.setattr(
         uvicorn_error,

@@ -3,7 +3,7 @@
 包含请求体大小限制、大请求体并发准入、Bearer 鉴权、健康检查、回环与非回环 Host 头防护、
 Web 操作台同源 Origin 与跨站 Sec-Fetch 校验、内层异常边界与最外层调用关联作用域九个 ASGI 中间件，
 /.well-known/mcp 端点发现 303 重定向路由，以及 streamable-http 监听与 TLS 配置。
-uvicorn.error 上的过滤器丢弃 uvicorn 对本项目已记录逃逸异常的重复记录。
+uvicorn.error 上的过滤器丢弃与已登记逃逸异常同一的记录。
 中间件经 Starlette add_middleware 装配到 MCPServer 的 streamable_http_app 外层，
 按装配逆序执行。
 MCPServer 实例 mcp、SDK 私有路由表助手与共享资源清理函数在调用时从 runtime 模块延迟导入。
@@ -298,7 +298,7 @@ async def _reject_host(send: Send, scope_type: str) -> None:
 async def _send_best_effort(response: Awaitable[None]) -> bool:
     """尽力发送响应，死连接上的直发失败降为 debug 静默，返回是否送达。
 
-    不登记逃逸的 BaseException：拒绝直发路径无已记录的原异常，登记会滤掉 uvicorn 的唯一记录。
+    不登记逃逸的 BaseException：拒绝直发路径无已记录的原异常，登记后过滤器会丢弃 uvicorn 的唯一记录。
     """
     try:
         await response
@@ -921,7 +921,7 @@ class _LoopbackHostGuardMiddleware:
 # 未捕获异常的 ERROR 文案，异常边界与最外层调用关联作用域共用。
 _UNCAUGHT_EXCEPTION_LOG_MESSAGE = "streamable-http 请求处理未捕获异常"
 
-# 本请求腿上抛到 uvicorn 的逃逸异常，所代表的未捕获异常已记录，不随调用关联作用域退出恢复。
+# 本请求腿上抛到 uvicorn 的逃逸异常，不随调用关联作用域退出恢复。
 # uvicorn 在同一 task 上下文内重复记录该异常，过滤器据此按同一性丢弃。
 _ESCAPED_EXCEPTION: ContextVar[BaseException | None] = ContextVar(
     "seedream_escaped_exception", default=None
@@ -975,7 +975,7 @@ class _ErrorBoundaryMiddleware:
                 _ESCAPED_EXCEPTION.set(escaped)
                 raise
             if not delivered:
-                # 重抛须留在 except 块本体：在发送助手内重抛会把 send 异常写进原异常的 __context__。
+                # 重抛须留在 except 块本体：在 _send_best_effort 内重抛会把 send 异常写进原异常的 __context__。
                 # 仅上抛时登记：补发成功则异常不出本层，上下文不留其引用。
                 _ESCAPED_EXCEPTION.set(exc)
                 raise
@@ -1201,7 +1201,7 @@ class _CallIdScopeMiddleware:
 
 
 class _UvicornDuplicateExceptionFilter(logging.Filter):
-    """只丢弃 uvicorn.error 对本项目已记录逃逸异常的重复记录的过滤器。"""
+    """只丢弃 uvicorn.error 上与已登记逃逸异常同一的记录的过滤器。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         exc = record.exc_info[1] if record.exc_info else None
@@ -1566,10 +1566,10 @@ def run_streamable_http(
         logger.info("streamable-http 已启用 TLS，最低协议版本 TLS 1.2")
     # uvicorn 缺省无限等待连接排空，长开 SSE 流会使 serve() 在 SIGTERM 后永不返回。
     # 取有界超时，超时后取消在途连接并进入本函数的退出清理。
-    # log_config=None 跳过 uvicorn 内置 dictConfig，uvicorn.* 日志传播到 root
-    # logger 经 InterceptHandler 汇入 loguru：access log 不再写 stdout 独立通道，
+    # log_config=None 跳过 uvicorn 内置 dictConfig，uvicorn.* 日志传播到 root logger，
+    # 经 InterceptHandler 汇入 loguru：access log 不再写 stdout 独立通道，
     # 控制字符防护与文件日志通道对 uvicorn 日志同样生效。
-    # uvicorn 对已记录逃逸异常的重复记录经 uvicorn.error 上的过滤器丢弃。
+    # 与已登记逃逸异常同一的 uvicorn 记录经 uvicorn.error 上的过滤器丢弃。
     _install_uvicorn_duplicate_filter()
     server = uvicorn.Server(
         uvicorn.Config(

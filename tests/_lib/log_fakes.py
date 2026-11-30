@@ -3,19 +3,18 @@
 RecordingLogger 供 test_browse_tool_result、test_client_refactor、
 test_client_request_redaction、test_download_manager_security、
 test_logging_setup、test_parallel_generation_tools、test_workspace_roots_scope、
-test_validation_prompt、test_sdk_adaptation_runtime_probe 与
-test_prepare_cache_single_flight 复用，替代各文件自持的近实现替身。
-opt(lazy=True) 的 callable 实参在记录时求值，若不求值，lambda 对象本身进入
-格式化字符串，会掩盖 _summarize_prompt 等求值路径未运行的回归。
-capture_loguru_messages 捕获进程级真实 loguru logger 的指定级别消息，供
-test_config_builder、test_find_images_directory 与 test_io_path_polish 等断言服务端告警。
+test_validation_prompt、test_sdk_adaptation_runtime_probe
+与 test_prepare_cache_single_flight 复用，替代各文件自持的近实现替身。
+opt(lazy=True) 的 callable 实参在记录时求值，若不求值，
+lambda 对象本身进入格式化字符串，会掩盖 _summarize_prompt 等求值路径未运行的回归。
+capture_loguru_messages 捕获进程级真实 loguru logger 的指定级别消息，
+供 test_config_builder、test_find_images_directory 与 test_io_path_polish 等断言服务端告警。
 capture_loguru_records 同机制捕获记录对象本身，供按记录字段过滤的断言复用。
-preserved_loguru_globals 放行块内对进程级 loguru sink 与 stdlib logging
-全局的改写、退出时恢复，供 test_logging_setup、test_cli_log_init_failure
-与 test_call_id_logging 复用。capturing_call_id_records 装配 call_id 日志配置
-并捕获记录对象，直接供 test_logging_setup、test_server_transport_options、
-test_transport_middleware_assembly、test_webapp_file_api 与
-test_streamable_http_e2e 复用，
+preserved_loguru_globals 放行块内对进程级 loguru sink 与 stdlib logging 全局的改写、
+退出时恢复，供 test_logging_setup、test_cli_log_init_failure 与 test_call_id_logging 复用。
+capturing_call_id_records 装配 call_id 日志配置并捕获记录对象，
+直接供 test_logging_setup、test_server_transport_options、
+test_transport_middleware_assembly、test_webapp_file_api 与 test_streamable_http_e2e 复用，
 另经 conftest 日志捕获类 fixture 供 test_call_id_propagation、
 test_call_id_dispatch_boundary 与 test_image_preview 复用。
 """
@@ -125,8 +124,8 @@ def capture_loguru_records(records: list[dict[str, Any]], level: str = "DEBUG") 
 def preserved_loguru_globals() -> Iterator[None]:
     """放行块内对进程级日志全局的改写，退出时恢复到进入前状态。
 
-    loguru sink 的构造参数不可由 id 取回，且 setup_logging 自身会拆除既有
-    sink，故退出时 loguru 重建为默认 stderr 单 sink 而非逐一复原。
+    loguru sink 的构造参数不可由 id 取回，且 setup_logging 自身会拆除既有 sink，
+    故退出时 loguru 重建为默认 stderr 单 sink 而非逐一复原。
     块内新实例化的 stdlib 具名 logger 级别重置为 NOTSET、过滤器清空。
     """
     root = logging.getLogger()

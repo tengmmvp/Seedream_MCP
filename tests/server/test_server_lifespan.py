@@ -670,8 +670,8 @@ def test_tighten_flat_tool_schemas_private_surface_guard() -> None:
     """全部注册工具经 SDK 私有面命中并完成收紧，SDK 升级改动私有面时本测试转红。
 
     依赖 mcp._tool_manager.list_tools 与 Tool.fn_metadata.arg_model 两个私有路径，
-    任一探测失败使收紧整体不落地，全量断言 additionalProperties 兜底报警。新注册
-    工具自动进入断言范围。
+    任一探测失败使收紧整体不落地，全量断言 additionalProperties 兜底报警。
+    新注册工具自动进入断言范围。
     """
     tools = server.mcp._tool_manager.list_tools()
     assert len(tools) >= 6
@@ -718,7 +718,7 @@ def _assert_output_metadata_preserved(tool: Tool) -> None:
     rebuilt = Tool.from_function(tool.fn).fn_metadata
     assert metadata.output_schema == rebuilt.output_schema, tool.name
     assert metadata.wrap_output == rebuilt.wrap_output, tool.name
-    # output_schema 由 output_model 推导，模型丢失或传错时与已发布 schema 不一致
+    # output_schema 由 output_model 推导，模型丢失或传错时与已发布 schema 不一致。
     rebuilt_from_model = FuncMetadata(
         arg_model=metadata.arg_model, output_model=metadata.output_model
     )
@@ -732,7 +732,7 @@ def test_optional_str_pre_parse_private_surface_guard(monkeypatch: pytest.Monkey
     任一探测失败使置换整体不落地，本断言兜底报警。
     组图 image 为 str | list[str] | None，不计入可选字符串字段。
     现有工具 wrap_output 均为 False，丢弃后与默认值无异，由基础类型返回值的探针补足。
-    现有工具的 output_schema 可由 output_model 重推，丢弃后不可见，由仅发布 schema 的探针补足。
+    现有工具 output_schema 可由 output_model 重推，丢弃后不可见，由仅发布 schema 的探针补足。
     """
     optional_str_fields: set[tuple[str, str]] = set()
     for tool in server.mcp._tool_manager.list_tools():

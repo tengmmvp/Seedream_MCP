@@ -96,12 +96,12 @@ class _GuardedStaticFiles(StaticFiles):
 
 
 def register_web_routes() -> None:
-    """向调用方 MCPServer 注册全部 Web 路由，按路径与方法判重保持幂等。"""
+    """向单例 mcp 注册全部 Web 路由，按路径与方法判重保持幂等。"""
     from ..server.runtime import custom_route_registered, locate_custom_routes, mcp
     from . import files, gallery, generate, meta
 
     existing = locate_custom_routes(mcp)
-    # 私有表缺失时退回实例身份守卫。
+    # 私有路由表缺失时退回实例身份守卫。
     if existing is None and mcp in _registered_servers:
         return
     routes: list[tuple[str, list[str], Any]] = [

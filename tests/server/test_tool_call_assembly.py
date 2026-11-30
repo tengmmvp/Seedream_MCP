@@ -1,7 +1,7 @@
 """MCP tools/call 平铺参数装配语义测试。
 
 经 MCPServer 真实 call 路径锁定平铺签名的 wire 契约：平铺键名反序列化、可选字段缺省不进 fields_set、
-组图配置缺省时生效上限按参考图数量自动推导、嵌套模型接受 JSON 形态入参、浏览工具缺省携带默认值、
+组图配置缺省时生效上限按参考图数量自动推导、嵌套模型接受 JSON 对象入参、浏览工具缺省携带默认值、
 可选字符串字段的 JSON 形态字符串原文保留而真实 null 与缺省同形、组图 image 的 JSON 数组字符串仍经 JSON 预解析。
 run_* 处理器以 spy 替换。
 """
@@ -410,7 +410,7 @@ async def test_run_tool_pipeline_rejects_unknown_kwargs_keys() -> None:
 
 # ==================== 可选字符串字段 JSON 预解析跳过 ====================
 
-# 五类可选字符串平铺字段各取一个代表，附该工具其余必填实参。
+# 五类可选字符串字段各取一个代表，附该工具其余必填实参。
 _OPTIONAL_STR_FIELD_CASES = [
     ("layer_decompose", "prompt", {"image": "https://example.com/ref.png"}),
     ("text_to_image", "size", {"prompt": "一只猫"}),
@@ -429,7 +429,7 @@ async def test_optional_str_fields_keep_json_shaped_strings_verbatim(
     base_args: dict[str, Any],
     literal: str,
 ) -> None:
-    """可选字符串平铺字段收到 JSON 形态字符串时原文进入输入模型并计入 fields_set。
+    """可选字符串字段收到 JSON 形态字符串时原文进入输入模型并计入 fields_set。
 
     SDK pre_parse_json 仅对恰为 str 的注解跳过 JSON 预解析。
     未经置换时 JSON 对象与数组字符串被解码后校验失败，字面量 "null" 静默变成 None。
@@ -450,7 +450,7 @@ async def test_optional_str_fields_accept_real_null_as_unset(
     field: str,
     base_args: dict[str, Any],
 ) -> None:
-    """可选字符串平铺字段收到真实 null 时落为 None 且不进 fields_set，与缺省同形。"""
+    """可选字符串字段收到真实 null 时落为 None 且不进 fields_set，与缺省同形。"""
     result = await mcp.call_tool(tool_name, {**base_args, field: None})
 
     assert isinstance(result, CallToolResult)

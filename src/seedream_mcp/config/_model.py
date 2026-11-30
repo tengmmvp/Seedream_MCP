@@ -94,7 +94,7 @@ _B64_JSON_PER_IMAGE_ENVELOPE = 4 * 1024
 # 等字段，量级与 _SSE_EVENT_ENVELOPE_MARGIN 一致。
 _B64_JSON_RESPONSE_ENVELOPE_MARGIN = 4 * 1024
 # response_body_limit 缺省时 url 响应格式的结构性固定上限：
-# 响应含产图 URL 数组与图层拆分的每层元数据及 OCR 树，满额百层也只数百 KB 量级，
+# 响应含产图 URL 数组与图层拆分的每层元数据及富文本 OCR 结果，满额百层也只数百 KB 量级，
 # 4MB 封顶留一个数量级余量。
 _URL_RESPONSE_BODY_LIMIT = 4 * 1024 * 1024
 # safety_identifier 显式配置值的长度上限：官方 API Reference 约束不超过 64 字符。
