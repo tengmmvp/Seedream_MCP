@@ -1,7 +1,8 @@
-"""_tighten_flat_tool_schemas 运行期 SDK 私有路径探测测试。
+"""SDK 适配函数的运行期私有路径探测测试。
 
-私有属性缺失时函数记录一条明确错误并跳过收紧，不抛异常不阻断启动；探测只在
-SDK 升级改动私有面时触发，正常路径由 test_server_lifespan 的私有面守护覆盖。
+覆盖 _tighten_flat_tool_schemas 与 _skip_json_pre_parse_for_optional_str。
+私有路径缺失时函数记录一条错误并整体不落地，不抛异常不阻断启动。
+探测只在 SDK 升级改动私有面时触发，正常路径由 test_server_lifespan 的私有面守护覆盖。
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase, FuncMetadata
 
 import seedream_mcp.server._registration as server
 
@@ -36,8 +37,8 @@ class _FakeToolManager:
         return list(self._tools)
 
 
-class _SampleArgModel(BaseModel):
-    """健康 arg_model 替身，支持收紧处的子类化与 model_config 合并。"""
+class _SampleArgModel(ArgModelBase):
+    """健康 arg_model 替身，支持收紧处的子类化与 FuncMetadata 构造。"""
 
     value: int = 0
 
@@ -50,10 +51,13 @@ def _install_fake_mcp(
     monkeypatch.setattr(server, "mcp", SimpleNamespace(_tool_manager=tool_manager))
 
 
+# ==================== _tighten_flat_tool_schemas 探测 ====================
+
+
 def test_tighten_skips_silently_when_tool_manager_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """mcp 对象缺少 _tool_manager 属性时记录一条错误并整体跳过，不抛异常。"""
+    """mcp 对象缺少 _tool_manager 属性时整体不落地，不抛异常。"""
     capture = RecordingLogger()
     monkeypatch.setattr(server, "logger", capture)
     monkeypatch.setattr(server, "mcp", object())
@@ -70,7 +74,7 @@ def test_tighten_skips_silently_when_tool_manager_missing(
 def test_tighten_skips_when_list_tools_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """工具管理器缺少 list_tools 方法时记录一条错误并整体跳过，不抛异常。"""
+    """工具管理器缺少 list_tools 方法时整体不落地，不抛异常。"""
     capture = RecordingLogger()
     monkeypatch.setattr(server, "logger", capture)
     monkeypatch.setattr(server, "mcp", SimpleNamespace(_tool_manager=object()))
@@ -85,7 +89,7 @@ def test_tighten_skips_when_list_tools_missing(
 def test_tighten_skips_when_tool_fn_metadata_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """工具缺少 fn_metadata 属性时记录一条错误并跳过，不改写任何工具。"""
+    """工具缺少 fn_metadata 属性时整体不落地，不改写任何工具。"""
     capture = RecordingLogger()
     tool = _FakeTool()
     _install_fake_mcp(monkeypatch, capture, _FakeToolManager([tool]))
@@ -101,7 +105,7 @@ def test_tighten_skips_when_tool_fn_metadata_missing(
 def test_tighten_skips_when_fn_metadata_arg_model_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fn_metadata 存在但 arg_model 为 None 时同样判定私有面失效并跳过。"""
+    """fn_metadata 存在但 arg_model 为 None 时同样整体不落地，不改写任何工具。"""
     capture = RecordingLogger()
     tool = _FakeTool(fn_metadata=SimpleNamespace(arg_model=None))
     _install_fake_mcp(monkeypatch, capture, _FakeToolManager([tool]))
@@ -129,3 +133,74 @@ def test_tighten_aborts_whole_registry_when_later_tool_lacks_arg_model(
     assert healthy.parameters == {}
     assert healthy.fn_metadata.arg_model is _SampleArgModel
     assert broken.parameters == {}
+
+
+# ==================== _skip_json_pre_parse_for_optional_str 探测 ====================
+
+
+def _healthy_metadata_tool() -> _FakeTool:
+    """携带真实 FuncMetadata 的健康工具替身，探测通过时会被置换。"""
+    return _FakeTool(fn_metadata=FuncMetadata(arg_model=_SampleArgModel))
+
+
+def test_pre_parse_skip_aborts_when_tool_manager_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mcp 对象缺少 _tool_manager 属性时整体不落地，不抛异常。"""
+    capture = RecordingLogger()
+    monkeypatch.setattr(server, "logger", capture)
+    monkeypatch.setattr(server, "mcp", object())
+
+    server._skip_json_pre_parse_for_optional_str()
+
+    assert len(capture.errors) == 1
+    assert "mcp._tool_manager.list_tools" in capture.errors[0]
+    assert "JSON 预解析补偿未落地" in capture.errors[0]
+    assert "守护测试将失败" in capture.errors[0]
+
+
+def test_pre_parse_skip_aborts_when_list_tools_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工具管理器缺少 list_tools 方法时整体不落地，工具保持原元数据。"""
+    capture = RecordingLogger()
+    healthy = _healthy_metadata_tool()
+    original = healthy.fn_metadata
+    monkeypatch.setattr(server, "logger", capture)
+    monkeypatch.setattr(
+        server, "mcp", SimpleNamespace(_tool_manager=SimpleNamespace(_tools=[healthy]))
+    )
+
+    server._skip_json_pre_parse_for_optional_str()
+
+    assert len(capture.errors) == 1
+    assert "mcp._tool_manager.list_tools" in capture.errors[0]
+    assert "JSON 预解析补偿未落地" in capture.errors[0]
+    assert healthy.fn_metadata is original
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        pytest.param(_FakeTool(), id="fn_metadata_missing"),
+        pytest.param(
+            _FakeTool(fn_metadata=SimpleNamespace(arg_model=_SampleArgModel)),
+            id="fn_metadata_not_func_metadata",
+        ),
+    ],
+)
+def test_pre_parse_skip_aborts_when_fn_metadata_not_func_metadata(
+    monkeypatch: pytest.MonkeyPatch, broken: _FakeTool
+) -> None:
+    """任一工具的 fn_metadata 缺失或不是 FuncMetadata 时整体不落地，健康工具保持原元数据。"""
+    capture = RecordingLogger()
+    healthy = _healthy_metadata_tool()
+    original = healthy.fn_metadata
+    _install_fake_mcp(monkeypatch, capture, _FakeToolManager([healthy, broken]))
+
+    server._skip_json_pre_parse_for_optional_str()
+
+    assert len(capture.errors) == 1
+    assert "tool.fn_metadata" in capture.errors[0]
+    assert "JSON 预解析补偿未落地" in capture.errors[0]
+    assert healthy.fn_metadata is original

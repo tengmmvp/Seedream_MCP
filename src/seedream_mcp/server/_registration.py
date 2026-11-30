@@ -2,7 +2,7 @@
 
 注册文生图、图文生图、多图融合、组图输出、图层拆分、图片浏览、模型信息查询
 七种 MCP 工具，风格预设 Prompt 与工作区、服务器信息、模型信息、Agent Skills
-资源；MCPServer 实例与共享资源生命周期由 runtime 模块持有，skill 常量与读取
+资源。MCPServer 实例与共享资源生命周期由 runtime 模块持有，skill 常量与读取
 函数位于 skills 模块，门面再导出见包 __init__。
 
 outputSchema 声明契约：七个工具函数的返回类型注解为
@@ -13,15 +13,18 @@ outputSchema 并校验 structuredContent，运行时返回的 CallToolResult 原
 inputSchema 平铺契约：六个带参工具以逐字段平铺参数声明而非单一 params 嵌套模型，
 FuncMetadata 不支持单参数 BaseModel 自动展开，嵌套声明会把 inputSchema 收敛为
 一个对象字段。平铺字段的名称、类型、默认值、约束与描述镜像 tools.schemas
-的输入模型，描述与约束字面量经该模块的共享常量引用；
+的输入模型，描述与约束字面量经该模块的共享常量引用。
 非空语义经签名层 ``_NON_BLANK_PATTERN`` 等价镜像，纯空白输入在协议层即被拒绝。
 浏览 directory 缺省与空串均指图片目录根，不镜像非空 pattern。
 工具体以 locals() 推导参数字典，排除集为签名中不属于输入模型的参数名，
-签名是参数字典的单一来源；
+签名是参数字典的单一来源。
 _run_tool_pipeline 过滤 None 字段组装输入模型并委托既有 run_* 处理器，未知键立即
 抛 TypeError，守护排除集配置错误。两侧等价性由 test_tool_parameter_order 断言
-锁定；inputSchema 的 additionalProperties 收紧覆盖含无参 get_model_info 在内的
+锁定。inputSchema 的 additionalProperties 收紧覆盖含无参 get_model_info 在内的
 全部注册工具，防未知参数被静默忽略。
+
+可选字符串字段 JSON 预解析跳过契约：这些字段（str | None）不经 SDK 预解析，
+JSON 形态与 "null" 字面量原文进入输入模型，与 Web 入口一致。
 """
 
 from __future__ import annotations
@@ -30,10 +33,12 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated, Any, cast
+from types import UnionType
+from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.resolve import ListRoots, Resolve
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.types import (
     CallToolResult,
     Icon,
@@ -788,6 +793,73 @@ def _tighten_flat_tool_schemas() -> None:
 
 
 _tighten_flat_tool_schemas()
+
+
+# ==================== 可选字符串字段 JSON 预解析跳过 ====================
+
+
+def _is_optional_str(annotation: Any) -> bool:
+    """判定注解是否为 str | None，剥 Annotated 后比较。"""
+    if get_origin(annotation) not in (Union, UnionType):
+        return False
+    non_none_args = [
+        get_args(arg)[0] if get_origin(arg) is Annotated else arg
+        for arg in get_args(annotation)
+        if arg is not type(None)
+    ]
+    return non_none_args == [str]
+
+
+class _OptionalStrSafeFuncMetadata(FuncMetadata):
+    """跳过可选字符串字段 JSON 预解析的参数元数据。"""
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        optional_str_keys: set[str] = set()
+        for name, info in self.arg_model.model_fields.items():
+            if _is_optional_str(info.annotation):
+                optional_str_keys.add(name)
+                if info.alias:
+                    optional_str_keys.add(info.alias)
+        delegated = super().pre_parse_json(
+            {key: value for key, value in data.items() if key not in optional_str_keys}
+        )
+        # 委托结果只含未摘除的键，合并后键序随入参保持。
+        return {**data, **delegated}
+
+
+def _skip_json_pre_parse_for_optional_str() -> None:
+    """把全部注册工具的参数元数据置换为跳过可选字符串字段 JSON 预解析的子类。
+
+    SDK pre_parse_json 仅对恰为 str 的注解跳过预解析，
+    str | None 字段的 JSON 形态字符串因此被解码：对象与数组校验失败，字面量 "null" 静默变成 None。
+    上游 MCP python-sdk 修复 PR #3056 合并升级后删除。
+    """
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    list_tools = getattr(tool_manager, "list_tools", None)
+    if tool_manager is None or list_tools is None:
+        logger.error(
+            "SDK 私有路径 mcp._tool_manager.list_tools 已变更，"
+            "可选字符串字段的 JSON 预解析补偿未落地，对应守护测试将失败，请适配新版 MCP SDK。"
+        )
+        return
+    tools = list_tools()
+    if any(not isinstance(getattr(tool, "fn_metadata", None), FuncMetadata) for tool in tools):
+        logger.error(
+            "SDK 私有路径 tool.fn_metadata 已变更，"
+            "可选字符串字段的 JSON 预解析补偿未落地，对应守护测试将失败，请适配新版 MCP SDK。"
+        )
+        return
+    for tool in tools:
+        metadata = tool.fn_metadata
+        tool.fn_metadata = _OptionalStrSafeFuncMetadata(
+            arg_model=metadata.arg_model,
+            output_schema=metadata.output_schema,
+            output_model=metadata.output_model,
+            wrap_output=metadata.wrap_output,
+        )
+
+
+_skip_json_pre_parse_for_optional_str()
 
 
 # ==================== MCP 资源定义 ====================

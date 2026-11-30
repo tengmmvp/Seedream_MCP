@@ -5,11 +5,14 @@ SeedreamClient 与 DownloadManager 为模块级单例，修复 stateless_http �
 """
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from mcp.client import Client
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.tools import Tool, ToolManager
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 
 from seedream_mcp.config import _builder as config_module
 import seedream_mcp.server.runtime as runtime
@@ -664,10 +667,10 @@ def test_reset_lifespan_state_no_longer_touches_results_module() -> None:
 
 
 def test_tighten_flat_tool_schemas_private_surface_guard() -> None:
-    """全部注册工具经 SDK 私有面命中并完成收紧，SDK 升级改动私有 API 时本测试转红。
+    """全部注册工具经 SDK 私有面命中并完成收紧，SDK 升级改动私有面时本测试转红。
 
-    依赖 mcp._tool_manager.list_tools 与 Tool.fn_metadata.arg_model 两个私有入口，
-    任一探测失败使收紧提前中止，全量断言 additionalProperties 兜底报警；新注册
+    依赖 mcp._tool_manager.list_tools 与 Tool.fn_metadata.arg_model 两个私有路径，
+    任一探测失败使收紧整体不落地，全量断言 additionalProperties 兜底报警。新注册
     工具自动进入断言范围。
     """
     tools = server.mcp._tool_manager.list_tools()
@@ -677,6 +680,88 @@ def test_tighten_flat_tool_schemas_private_surface_guard() -> None:
         assert tool.parameters.get("additionalProperties") is False, tool.name
         arg_model = tool.fn_metadata.arg_model
         assert arg_model.model_config.get("extra") == "forbid", tool.name
+
+
+# ==================== 可选字符串字段 JSON 预解析跳过版本守护 ====================
+
+_OPTIONAL_STR_GENERATION_TOOLS = (
+    "text_to_image",
+    "image_to_image",
+    "multi_image_fusion",
+    "sequential_generation",
+    "layer_decompose",
+)
+_EXPECTED_OPTIONAL_STR_FIELDS = {
+    ("layer_decompose", "prompt"),
+    ("browse_images", "directory"),
+    *(
+        (tool_name, field)
+        for tool_name in _OPTIONAL_STR_GENERATION_TOOLS
+        for field in ("size", "save_path", "custom_name")
+    ),
+}
+
+
+def _primitive_return_probe(value: int) -> str:
+    """基础类型返回值的探针工具，SDK 为其置 wrap_output=True。"""
+    raise NotImplementedError
+
+
+def _schema_only_probe(value: int) -> str:
+    """手工构造元数据的探针工具，仅发布 output_schema 而无 output_model。"""
+    raise NotImplementedError
+
+
+def _assert_output_metadata_preserved(tool: Tool) -> None:
+    """置换后的输出侧元数据与 SDK 对同一函数的重建一致。"""
+    metadata = tool.fn_metadata
+    rebuilt = Tool.from_function(tool.fn).fn_metadata
+    assert metadata.output_schema == rebuilt.output_schema, tool.name
+    assert metadata.wrap_output == rebuilt.wrap_output, tool.name
+    # output_schema 由 output_model 推导，模型丢失或传错时与已发布 schema 不一致
+    rebuilt_from_model = FuncMetadata(
+        arg_model=metadata.arg_model, output_model=metadata.output_model
+    )
+    assert rebuilt_from_model.output_schema == metadata.output_schema, tool.name
+
+
+def test_optional_str_pre_parse_private_surface_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """全部注册工具的参数元数据已置换为跳过可选字符串字段 JSON 预解析的子类且输出侧字段完整，SDK 升级改动私有面时本测试转红。
+
+    依赖 mcp._tool_manager.list_tools 与 Tool.fn_metadata 两个私有路径。
+    任一探测失败使置换整体不落地，本断言兜底报警。
+    组图 image 为 str | list[str] | None，不计入可选字符串字段。
+    现有工具 wrap_output 均为 False，丢弃后与默认值无异，由基础类型返回值的探针补足。
+    现有工具的 output_schema 可由 output_model 重推，丢弃后不可见，由仅发布 schema 的探针补足。
+    """
+    optional_str_fields: set[tuple[str, str]] = set()
+    for tool in server.mcp._tool_manager.list_tools():
+        assert isinstance(tool.fn_metadata, FuncMetadata), tool.name
+        assert isinstance(
+            tool.fn_metadata, registration_module._OptionalStrSafeFuncMetadata
+        ), tool.name
+        _assert_output_metadata_preserved(tool)
+        for field, info in tool.fn_metadata.arg_model.model_fields.items():
+            if registration_module._is_optional_str(info.annotation):
+                optional_str_fields.add((tool.name, field))
+
+    assert optional_str_fields == _EXPECTED_OPTIONAL_STR_FIELDS
+
+    probe = Tool.from_function(_primitive_return_probe)
+    schema_probe = Tool.from_function(_schema_only_probe, structured_output=False)
+    schema_probe.fn_metadata = FuncMetadata(
+        arg_model=schema_probe.fn_metadata.arg_model, output_schema={"type": "object"}
+    )
+    monkeypatch.setattr(
+        registration_module,
+        "mcp",
+        SimpleNamespace(_tool_manager=ToolManager(tools=[probe, schema_probe])),
+    )
+    registration_module._skip_json_pre_parse_for_optional_str()
+    assert isinstance(probe.fn_metadata, registration_module._OptionalStrSafeFuncMetadata)
+    _assert_output_metadata_preserved(probe)
+    assert isinstance(schema_probe.fn_metadata, registration_module._OptionalStrSafeFuncMetadata)
+    assert schema_probe.fn_metadata.output_schema == {"type": "object"}
 
 
 # ==================== requestState 密钥环重绑 ====================
