@@ -615,28 +615,146 @@ def test_setup_uv_step_pins_reports_each_step_in_order(
     assert _setup_uv_step_pins(text) == expected
 
 
+# 须钉版 setup-uv 的工作流即 run 步骤直接调用 uv 的工作流。
+# 仅经 reusable-checks.yml 间接调用的不另行钉版。
+_SETUP_UV_PINNED_WORKFLOWS = ("audit.yml", "release.yml", "reusable-checks.yml")
+
+
+def _setup_uv_pin_drifts(
+    step_pins_by_workflow: dict[str, list[list[str]]], pinned: str
+) -> list[str]:
+    """逐工作流返回 setup-uv 钉版相对 pinned 的偏离描述，空列表即全部同钉。
+
+    须钉版的工作流不在输入中或无 setup-uv 步骤即偏离。
+    其余工作流只校验已有步骤，每步须恰钉 pinned 一处。
+    """
+    drifts: list[str] = []
+    for name in sorted(set(step_pins_by_workflow) | set(_SETUP_UV_PINNED_WORKFLOWS)):
+        step_pins = step_pins_by_workflow.get(name, [])
+        if not step_pins and name in _SETUP_UV_PINNED_WORKFLOWS:
+            drifts.append(f"{name} 须有 setup-uv 钉版步骤")
+        for ordinal, pins in enumerate(step_pins, start=1):
+            if pins != [pinned]:
+                drifts.append(
+                    f"{name} 第 {ordinal} 个 setup-uv 步骤须恰钉一处 version: {pinned}，实际 {pins}"
+                )
+    return drifts
+
+
+@pytest.mark.parametrize(
+    ("step_pins_by_workflow", "expected"),
+    [
+        pytest.param(
+            {
+                "audit.yml": [],
+                "deploy.yml": [["0.13.7"]],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            ["audit.yml 须有 setup-uv 钉版步骤"],
+            id="audit-missing-pin-not-offset-by-extra-workflow",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"]],
+                "deploy.yml": [["0.13.7"]],
+                "release.yml": [],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            ["release.yml 须有 setup-uv 钉版步骤"],
+            id="release-missing-pin-not-offset-by-extra-workflow",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"]],
+                "deploy.yml": [["0.13.7"]],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [],
+            },
+            ["reusable-checks.yml 须有 setup-uv 钉版步骤"],
+            id="reusable-checks-missing-pin-not-offset-by-extra-workflow",
+        ),
+        pytest.param(
+            {"release.yml": [["0.13.7"]], "reusable-checks.yml": [["0.13.7"]]},
+            ["audit.yml 须有 setup-uv 钉版步骤"],
+            id="required-workflow-absent-from-input",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"]],
+                "ci.yml": [],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [["0.13.7"]],
+                "sdk-lower-bound.yml": [],
+            },
+            [],
+            id="indirect-caller-without-setup-uv-exempt",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"]],
+                "release.yml": [["0.13.7"], ["0.13.6"]],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            ["release.yml 第 2 个 setup-uv 步骤须恰钉一处 version: 0.13.7，实际 ['0.13.6']"],
+            id="every-step-checked-in-order",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7", "0.13.7"]],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            [
+                "audit.yml 第 1 个 setup-uv 步骤须恰钉一处 version: 0.13.7，实际 ['0.13.7', '0.13.7']"
+            ],
+            id="double-pin-in-one-step",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"], ["0.13.7"]],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            [],
+            id="one-pin-per-step-across-steps",
+        ),
+        pytest.param(
+            {
+                "audit.yml": [["0.13.7"]],
+                "deploy.yml": [[]],
+                "release.yml": [["0.13.7"]],
+                "reusable-checks.yml": [["0.13.7"]],
+            },
+            ["deploy.yml 第 1 个 setup-uv 步骤须恰钉一处 version: 0.13.7，实际 []"],
+            id="extra-workflow-unpinned-step",
+        ),
+    ],
+)
+def test_setup_uv_pin_drifts_requires_each_pinned_workflow(
+    step_pins_by_workflow: dict[str, list[list[str]]], expected: list[str]
+) -> None:
+    """钉版缺失不被别处新增的钉版抵数。
+
+    须钉版工作流缺步骤或不在输入中均报偏离，间接调用方无步骤不算偏离。
+    全部工作流的已有步骤逐步校验，每步恰钉一处。
+    """
+    assert _setup_uv_pin_drifts(step_pins_by_workflow, "0.13.7") == expected
+
+
 def test_uv_version_pinned_to_dockerfile() -> None:
     """uv 版本五处同钉，任一漂移即失败。
 
-    五处为 Dockerfile 的 UV_VERSION、三个工作流的 setup-uv 与 pyproject 的 required-version。
+    五处为 Dockerfile 的 UV_VERSION、audit.yml、release.yml、reusable-checks.yml 的 setup-uv
+    与 pyproject 的 required-version。
     """
     pinned = _dockerfile_uv_pin((_REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"))
-    setup_uv_pins = {
-        workflow.name: step_pins
+    step_pins_by_workflow = {
+        workflow.name: _setup_uv_step_pins(_workflow_text(workflow.name))
         for workflow in _workflow_paths()
-        if (step_pins := _setup_uv_step_pins(_workflow_text(workflow.name)))
     }
-    assert len(setup_uv_pins) >= 3, (
-        f"setup-uv 跨不少于三个工作流重复钉版是本守护的目标形态，"
-        f"实际 {len(setup_uv_pins)} 个: {list(setup_uv_pins)}"
-    )
-    for name, step_pins in setup_uv_pins.items():
-        for ordinal, pins in enumerate(step_pins, start=1):
-            assert pins, f"{name} 第 {ordinal} 个 setup-uv 步骤未钉 version"
-            assert pins == [pinned], (
-                f"{name} 第 {ordinal} 个 setup-uv 步骤须恰钉一处 version: {pinned}，"
-                f"与 Dockerfile UV_VERSION 同源，实际 {pins}"
-            )
+    drifts = _setup_uv_pin_drifts(step_pins_by_workflow, pinned)
+    assert not drifts, "setup-uv 钉版与 Dockerfile UV_VERSION 不同源:\n" + "\n".join(drifts)
     pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     required_version = pyproject.get("tool", {}).get("uv", {}).get("required-version")
     assert (

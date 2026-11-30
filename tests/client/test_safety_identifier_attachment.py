@@ -19,7 +19,6 @@ from _lib.log_fakes import capture_loguru_messages
 
 from seedream_mcp.client import SeedreamClient
 from seedream_mcp.config import SeedreamConfig
-from seedream_mcp.utils.core.safety import derive_safety_identifier
 
 # 5.5 家族声明 supports_safety_identifier=True，5.0 家族声明 False。
 _SUPPORTED_MODEL_ID = "doubao-seedream-5-5-261028"
@@ -49,11 +48,15 @@ async def test_supported_model_attaches_derived_identifier_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """默认开关且模型支持时，请求体携带系统派生标识。"""
+    probes = stub_identity_probes(monkeypatch, host="spec-host", user="spec-user")
+
     body = await _sent_request_body(
         monkeypatch, SeedreamConfig(api_key="k", model_id=_SUPPORTED_MODEL_ID)
     )
 
-    assert body["safety_identifier"] == derive_safety_identifier()
+    expected = hashlib.sha256(b"spec-host\nspec-user").hexdigest()[:32]
+    assert body["safety_identifier"] == expected
+    assert probes == ["node", "getuser"]
 
 
 async def test_explicit_identifier_takes_priority_over_derived(

@@ -190,6 +190,10 @@ def test_compose_env_defaults_match_config_defaults() -> None:
     assert not mismatches, f"compose 默认值与 config 不一致: {mismatches}"
 
 
+# 组标题对账的非空锚点：首末两组在两侧同时出现即提取器仍能解析真实文件。
+_GROUP_TITLE_ANCHORS = ("必需配置", "传输与 Web")
+
+
 def _example_group_titles() -> list[str]:
     """提取 .env.example 的组标题：上下均为分隔线的独立注释行。"""
     lines = _example_path().read_text(encoding="utf-8").splitlines()
@@ -234,10 +238,18 @@ def test_compose_group_titles_match_example_groups() -> None:
 
     compose 的 environment 只保留组间导航注释，逐键语义以 .env.example 为
     单一来源；组名漂移（新增组、改名、错序）会使两侧对照断裂，在此失败。
+    两侧提取均为空时相等比较空转通过，先逐侧确认非空且首末两组锚点在场。
     """
-    assert _compose_group_titles() == _example_group_titles(), (
+    compose_titles = _compose_group_titles()
+    example_titles = _example_group_titles()
+    for side, titles in (("compose", compose_titles), (".env.example", example_titles)):
+        assert titles, f"{side} 未提取到任何组标题，解析失效"
+        missing = [anchor for anchor in _GROUP_TITLE_ANCHORS if anchor not in titles]
+        assert not missing, f"{side} 缺少组标题锚点 {missing}"
+
+    assert compose_titles == example_titles, (
         f"compose 组注释与 .env.example 组标题不一致: "
-        f"compose={_compose_group_titles()} example={_example_group_titles()}"
+        f"compose={compose_titles} example={example_titles}"
     )
 
 

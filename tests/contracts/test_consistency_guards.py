@@ -21,6 +21,7 @@ import functools
 import io
 import re
 import tokenize
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -593,17 +594,24 @@ def _error_log_call_carries_stack(call: ast.Call) -> bool:
     return False
 
 
-def _handler_reraises(handler: ast.ExceptHandler) -> bool:
-    """处理器体内是否重新上抛；嵌套函数与 lambda 作用域内的 raise 不外抛，不计。"""
-    stack: list[ast.AST] = list(handler.body)
+def _own_scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """产出语句序列自身作用域内的节点。
+
+    控制流块随语句执行，照常下探。
+    嵌套函数与 lambda 节点整体到边界即止：其体仅被调用时执行，装饰器与默认值亦不计作自身语句。
+    """
+    stack: list[ast.AST] = list(body)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             continue
-        if isinstance(node, ast.Raise):
-            return True
+        yield node
         stack.extend(ast.iter_child_nodes(node))
-    return False
+
+
+def _handler_reraises(handler: ast.ExceptHandler) -> bool:
+    """处理器体内是否重新上抛；嵌套函数与 lambda 作用域内的 raise 不外抛，不计。"""
+    return any(isinstance(node, ast.Raise) for node in _own_scope_nodes(handler.body))
 
 
 def _names_derived_from_caught_name(handler: ast.ExceptHandler) -> set[str]:
@@ -615,11 +623,7 @@ def _names_derived_from_caught_name(handler: ast.ExceptHandler) -> set[str]:
     if caught is None:
         return set()
     derived: set[str] = set()
-    stack: list[ast.AST] = list(handler.body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            continue
+    for node in _own_scope_nodes(handler.body):
         target: ast.expr | None = None
         value: ast.expr | None = None
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -632,7 +636,6 @@ def _names_derived_from_caught_name(handler: ast.ExceptHandler) -> set[str]:
             and any(isinstance(child, ast.Name) and child.id == caught for child in ast.walk(value))
         ):
             derived.add(target.id)
-        stack.extend(ast.iter_child_nodes(node))
     return derived
 
 
@@ -1306,39 +1309,31 @@ def test_context_name_probing_extraction_covers_reference_forms() -> None:
     ]
 
 
+def _enters_scope_via_with(func: ast.FunctionDef | ast.AsyncFunctionDef, scope_name: str) -> bool:
+    """判定函数自身语句是否以 with/async with 的任一上下文项进入指定名字的作用域。"""
+    return any(
+        isinstance(item.context_expr, ast.Call) and _call_tail_name(item.context_expr) == scope_name
+        for node in _own_scope_nodes(func.body)
+        if isinstance(node, (ast.With, ast.AsyncWith))
+        for item in node.items
+    )
+
+
 def _opens_call_id_scope(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """判定函数体是否以 with/async with call_id_scope() 开启调用关联作用域。"""
-    for node in ast.walk(func):
-        if not isinstance(node, (ast.With, ast.AsyncWith)):
-            continue
-        if any(
-            isinstance(item.context_expr, ast.Call)
-            and _call_tail_name(item.context_expr) == "call_id_scope"
-            for item in node.items
-        ):
-            return True
-    return False
+    """判定函数自身语句是否开启 call_id_scope 调用关联作用域。"""
+    return _enters_scope_via_with(func, "call_id_scope")
 
 
 def _enters_entry_call_scopes(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """判定函数体是否以 with/async with 进入 _entry_call_scopes 入口作用域。"""
-    for node in ast.walk(func):
-        if not isinstance(node, (ast.With, ast.AsyncWith)):
-            continue
-        if any(
-            isinstance(item.context_expr, ast.Call)
-            and _call_tail_name(item.context_expr) == "_entry_call_scopes"
-            for item in node.items
-        ):
-            return True
-    return False
+    """判定函数自身语句是否进入 _entry_call_scopes 入口作用域。"""
+    return _enters_scope_via_with(func, "_entry_call_scopes")
 
 
 def _delegates_generation_tool(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """判定函数体是否经 _run_generation_tool 委托。"""
+    """判定函数自身语句是否经 _run_generation_tool 委托。"""
     return any(
         _call_tail_name(node) == "_run_generation_tool"
-        for node in ast.walk(func)
+        for node in _own_scope_nodes(func.body)
         if isinstance(node, ast.Call)
     )
 
@@ -1376,6 +1371,127 @@ def test_run_tool_entries_open_call_id_scope() -> None:
         and not _delegates_generation_tool(node)
     )
     assert offenders == [], f"run_* 入口未进入调用关联作用域: {offenders}"
+
+
+def _parse_function(source: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    """解析源码片段并取其唯一的顶层函数定义。"""
+    (node,) = ast.parse(source).body
+    assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    return node
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "async def run():\n    with call_id_scope():\n        return await h()",
+            (True, False, False),
+        ),
+        (
+            "async def run():\n    async with _entry_call_scopes(None):\n        return await h()",
+            (False, True, False),
+        ),
+        ("async def run():\n    return await _run_generation_tool(None)", (False, False, True)),
+        (
+            "async def run():\n"
+            "    try:\n"
+            "        with call_id_scope():\n"
+            "            return await h()\n"
+            "    finally:\n"
+            "        pass",
+            (True, False, False),
+        ),
+        (
+            "async def run():\n"
+            "    if flag:\n"
+            "        async with _entry_call_scopes(None):\n"
+            "            return await h()\n"
+            "    return None",
+            (False, True, False),
+        ),
+        (
+            "async def run():\n"
+            "    try:\n"
+            "        return await _run_generation_tool(None)\n"
+            "    finally:\n"
+            "        pass",
+            (False, False, True),
+        ),
+        (
+            "async def run():\n"
+            "    with call_id_scope():\n"
+            "        return await _run_generation_tool(None)",
+            (True, False, True),
+        ),
+        (
+            "async def run():\n"
+            "    async with locking():\n"
+            "        with call_id_scope():\n"
+            "            return await h()",
+            (True, False, False),
+        ),
+        (
+            "async def run():\n"
+            "    async def helper():\n"
+            "        with call_id_scope():\n"
+            "            async with _entry_call_scopes(None):\n"
+            "                return await _run_generation_tool(None)\n"
+            "    return helper\n",
+            (False, False, False),
+        ),
+        (
+            "async def run():\n"
+            "    def helper():\n"
+            "        with call_id_scope():\n"
+            "            return _run_generation_tool(None)\n"
+            "    return helper\n",
+            (False, False, False),
+        ),
+        ("async def run():\n    return lambda: _run_generation_tool(None)", (False, False, False)),
+        (
+            "@_run_generation_tool()\nasync def run(p=_run_generation_tool(None)):\n    return await h()",
+            (False, False, False),
+        ),
+        (
+            "async def run():\n"
+            "    @_run_generation_tool()\n"
+            "    def helper(p=_run_generation_tool(None)):\n"
+            "        return helper\n",
+            (False, False, False),
+        ),
+        (
+            "async def run():\n    return lambda p=_run_generation_tool(None): p",
+            (False, False, False),
+        ),
+        (
+            "async def run():\n"
+            "    result = await _run_generation_tool(None)\n"
+            "    return sorted(result, key=lambda item: item)\n",
+            (False, False, True),
+        ),
+        (
+            "async def run():\n"
+            "    async with _entry_call_scopes(None):\n"
+            "        data = await h()\n"
+            "    async def helper():\n"
+            "        with call_id_scope():\n"
+            "            return data\n"
+            "    return helper\n",
+            (False, True, False),
+        ),
+    ],
+)
+def test_run_tool_entry_detectors_count_own_statements_only(
+    source: str, expected: tuple[bool, bool, bool]
+) -> None:
+    """检测器只计入口自身语句：控制流块内的作用域进入与委托照常计入，嵌套函数、lambda 体与定义期表达式不计。"""
+    func = _parse_function(source)
+
+    assert (
+        _opens_call_id_scope(func),
+        _enters_entry_call_scopes(func),
+        _delegates_generation_tool(func),
+    ) == expected
 
 
 # ==================== 零覆盖小面 ====================
